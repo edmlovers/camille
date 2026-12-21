@@ -1,0 +1,138 @@
+package storage
+
+import (
+	"context"
+	"time"
+)
+
+const DefaultQueue = "default"
+
+type ExecutionStatus string
+
+const (
+	StatusPending   ExecutionStatus = "pending"
+	StatusRunning   ExecutionStatus = "running"
+	StatusWaiting   ExecutionStatus = "waiting"
+	StatusCompleted ExecutionStatus = "completed"
+	StatusFailed    ExecutionStatus = "failed"
+	StatusCanceled  ExecutionStatus = "canceled"
+)
+
+func (s ExecutionStatus) IsTerminal() bool {
+	return s == StatusCompleted || s == StatusFailed || s == StatusCanceled
+}
+
+type Execution struct {
+	ID              string
+	WorkflowName    string
+	Queue           string
+	IdempotencyKey  string
+	Status          ExecutionStatus
+	Version         int64
+	LeaseOwner      string
+	LeaseToken      int64
+	LeaseExpiresAt  *time.Time
+	WakeupAt        *time.Time
+	WaitingSignal   string
+	Attempt         int
+	MaxAttempts     int
+	CancelRequested bool
+	Input           []byte
+	Output          []byte
+	Error           string
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+}
+
+type EventType string
+
+const (
+	EventStepCompleted      EventType = "step_completed"
+	EventStepFailed         EventType = "step_failed"
+	EventStepRetryScheduled EventType = "step_retry_scheduled"
+	EventSleepScheduled     EventType = "sleep_scheduled"
+	EventSleepCompleted     EventType = "sleep_completed"
+	EventWaitSignal         EventType = "wait_signal_scheduled"
+	EventSignalReceived     EventType = "signal_received"
+	EventSignalTimedOut     EventType = "signal_timed_out"
+	EventVersionMarker      EventType = "version_marker"
+)
+
+type JournalEvent struct {
+	ExecutionID string
+	Seq         int64
+	Type        EventType
+	StepKey     string
+	Attempt     int
+	Payload     []byte
+	Error       string
+	WakeupAt    *time.Time
+	CreatedAt   time.Time
+}
+
+type Signal struct {
+	ID          string
+	ExecutionID string
+	Name        string
+	Payload     []byte
+	ConsumedSeq int64
+	CreatedAt   time.Time
+}
+
+type ClaimedExecution struct {
+	Execution Execution
+}
+
+type CommitTurnRequest struct {
+	ExecutionID      string
+	LeaseToken       int64
+	ExpectedVersion  int64
+	NewStatus        ExecutionStatus
+	KeepLease        bool
+	LeaseTTL         time.Duration
+	WakeupAt         *time.Time
+	WaitingSignal    string
+	Output           []byte
+	Error            string
+	Events           []JournalEvent
+	ConsumeSignalID  string
+	ConsumeSignalSeq int64
+}
+
+type CommitTurnResult struct {
+	NewVersion     int64
+	LeaseExpiresAt *time.Time
+
+	WokenBySignal bool
+}
+
+type ListExecutionsFilter struct {
+	Queue        string
+	Status       ExecutionStatus
+	WorkflowName string
+	Limit        int
+}
+
+type Store interface {
+	CreateExecution(ctx context.Context, exec Execution) (stored Execution, created bool, err error)
+
+	ClaimExecutions(ctx context.Context, workerID string, queue string, leaseTTL time.Duration, limit int) ([]ClaimedExecution, error)
+
+	RenewLease(ctx context.Context, execID string, leaseToken int64, leaseTTL time.Duration) error
+
+	CommitTurn(ctx context.Context, req CommitTurnRequest) (CommitTurnResult, error)
+
+	DeliverSignal(ctx context.Context, execID string, sig Signal) error
+
+	ListUnconsumedSignals(ctx context.Context, execID string, name string) ([]Signal, error)
+
+	CancelExecution(ctx context.Context, execID string) error
+
+	RetryExecution(ctx context.Context, execID string) error
+
+	GetExecution(ctx context.Context, execID string) (Execution, error)
+
+	LoadJournal(ctx context.Context, execID string) ([]JournalEvent, error)
+
+	ListExecutions(ctx context.Context, filter ListExecutionsFilter) ([]Execution, error)
+}

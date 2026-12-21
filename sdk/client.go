@@ -1,0 +1,129 @@
+package sdk
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/edmlovers/camille/engine"
+	"github.com/edmlovers/camille/protocol"
+	"github.com/edmlovers/camille/storage"
+)
+
+type Client struct {
+	proto protocol.EngineProtocol
+	codec engine.Codec
+}
+
+func NewClient(proto protocol.EngineProtocol, codec engine.Codec) *Client {
+	if codec == nil {
+		codec = engine.JSONCodec{}
+	}
+	return &Client{proto: proto, codec: codec}
+}
+
+func NewClientFromEngine(eng *engine.Engine) *Client {
+	return NewClient(eng.Protocol(), eng.Codec())
+}
+
+type StartOption func(*protocol.StartExecutionRequest)
+
+func WithExecutionID(id string) StartOption {
+	return func(r *protocol.StartExecutionRequest) { r.ID = id }
+}
+
+func WithQueue(queue string) StartOption {
+	return func(r *protocol.StartExecutionRequest) { r.Queue = queue }
+}
+
+func WithIdempotencyKey(key string) StartOption {
+	return func(r *protocol.StartExecutionRequest) { r.IdempotencyKey = key }
+}
+
+func WithMaxAttempts(n int) StartOption {
+	return func(r *protocol.StartExecutionRequest) { r.MaxAttempts = n }
+}
+
+type ExecutionHandle[Out any] struct {
+	ID      string
+	Created bool
+	client  *Client
+}
+
+func (h ExecutionHandle[Out]) Get(ctx context.Context) (storage.Execution, error) {
+	return h.client.proto.GetExecution(ctx, h.ID)
+}
+
+func (h ExecutionHandle[Out]) Result(ctx context.Context) (Out, error) {
+	var zero Out
+	exec, err := h.client.proto.GetExecution(ctx, h.ID)
+	if err != nil {
+		return zero, err
+	}
+	switch exec.Status {
+	case storage.StatusCompleted:
+		var out Out
+		if len(exec.Output) > 0 {
+			if err := h.client.codec.Unmarshal(exec.Output, &out); err != nil {
+				return zero, fmt.Errorf("camille: unmarshal execution output: %w", err)
+			}
+		}
+		return out, nil
+	case storage.StatusFailed:
+		return zero, fmt.Errorf("execution %s failed: %s", exec.ID, exec.Error)
+	case storage.StatusCanceled:
+		return zero, fmt.Errorf("execution %s canceled", exec.ID)
+	default:
+		return zero, ErrNotCompleted
+	}
+}
+
+func Start[In any, Out any](ctx context.Context, client *Client, wf WorkflowDef[In, Out], input In, opts ...StartOption) (ExecutionHandle[Out], error) {
+	rawIn, err := client.codec.Marshal(input)
+	if err != nil {
+		return ExecutionHandle[Out]{}, fmt.Errorf("camille: marshal workflow %q input: %w", wf.name, err)
+	}
+	req := protocol.StartExecutionRequest{
+		WorkflowName: wf.name,
+		Input:        rawIn,
+	}
+	for _, opt := range opts {
+		opt(&req)
+	}
+	exec, created, err := client.proto.StartExecution(ctx, req)
+	if err != nil {
+		return ExecutionHandle[Out]{}, err
+	}
+	return ExecutionHandle[Out]{
+		ID:      exec.ID,
+		Created: created,
+		client:  client,
+	}, nil
+}
+
+func Signal[T any](ctx context.Context, client *Client, execID string, signalID string, name string, payload T) error {
+	raw, err := client.codec.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("camille: marshal signal %q payload: %w", name, err)
+	}
+	return client.proto.DeliverSignal(ctx, execID, storage.Signal{
+		ID:      signalID,
+		Name:    name,
+		Payload: raw,
+	})
+}
+
+func (c *Client) Cancel(ctx context.Context, execID string) error {
+	return c.proto.CancelExecution(ctx, execID)
+}
+
+func (c *Client) Retry(ctx context.Context, execID string) error {
+	return c.proto.RetryExecution(ctx, execID)
+}
+
+func (c *Client) GetExecution(ctx context.Context, execID string) (storage.Execution, error) {
+	return c.proto.GetExecution(ctx, execID)
+}
+
+func (c *Client) LoadJournal(ctx context.Context, execID string) ([]storage.JournalEvent, error) {
+	return c.proto.LoadJournal(ctx, execID)
+}
