@@ -121,8 +121,25 @@ Core methods:
 
 ---
 
-## 8. Roadmap
+## 8. Settled v0.1.0 Design Decisions
 
-- **v0.1.0**: Embedded Go SDK + `EngineProtocol` + `memory` & `postgres` backends + `storagetest` + `durabletest` (Virtual Clock) + `camille` CLI (`inspect`, `replay`).
+- **Typed SDK & Explicit Step Keys**: Workflows are defined via typed handles (`WorkflowDef[In, Out]`) for end-to-end type-safe registration and invocation. `Step` requires an explicit `stepKey` for clear determinism diffs.
+- **Suspend & Abort Control Flow**: `Sleep`, `WaitForEvent`, and `DeterminismError` unwind the workflow function using an internal sentinel `panic`/`recover`; business errors from `Step` are returned as normal Go `error` values.
+- **Checkpoint-per-Step with Retained Lease**: Each completed `Step` commits immediately via `CommitTurn` (persisting the journal event and bumping `Version`) while keeping the active lease so subsequent steps run without re-polling.
+- **Step-Level Retry with Durable Backoff**: Each `Step` supports its own `RetryPolicy` and `NonRetryableError`. Failed retryable attempts are persisted and the execution parks as `pending` with `wakeup_at = now + backoff` (releasing the worker slot and working instantaneously with virtual clocks). `Execution.MaxAttempts` handles worker crashes and poison pills.
+- **Buffered Signal Inbox**: `WaitForEvent` consumes signals FIFO per `(ExecutionID, Name)` even if delivered before the workflow parks, marking `ConsumedSeq` on consumption, with optional timeout returning `ErrTimeout`.
+- **`Version` Primitive**: Temporal-style `Version(ctx, changeID, minSupported, maxSupported) int` recorded in the journal and validated against `[minSupported, maxSupported]` on replay.
+- **Cooperative Cancellation**: `RenewLease` signals cancellation (`ErrExecutionCanceled`) so the worker immediately cancels the active `Step`'s `context.Context`.
+- **Wakeup & Dependencies**: Configurable worker `PollInterval` plus an in-process wake channel in Embedded mode. Core, SDK, `memory`, `storagetest`, and `durabletest` have zero external dependencies (using `log/slog` and lightweight observability hooks); only `storage/postgres` pulls `jackc/pgx/v5` with `//go:embed` SQL migrations.
+- **CLI & Local Replay**: `camille` CLI connects directly to Postgres via `--dsn`/`CAMILLE_DSN` for `inspect` (`--json`, `--export`), `cancel`, and `retry`, paired with `durabletest.ReplayFromJSON` for local determinism testing against user workflow code.
+
+---
+
+## 9. Roadmap
+
+- **v0.1.0** (delivered in 3 milestones):
+  - **M1**: Core `engine`, `protocol`, typed `sdk`, `storage/memory`, `storage/storagetest`, `durabletest` (Virtual Clock + JSON replay).
+  - **M2**: `storage/postgres` (`pgx/v5` + embedded migrations + `docker-compose.yml`) + `FaultyStore` chaos wrapper.
+  - **M3**: `cmd/camille` CLI (`inspect`, `cancel`, `retry`, `--export`).
 - **v0.2.0**: Standalone Server (ConnectRPC/gRPC) + Remote Go Client + SQLite backend.
 - **v0.3.0**: `Parallel` steps, NoSQL/KV backend (DynamoDB/FoundationDB), Sharded Dispatcher, polyglot SDKs (TS/Python).
