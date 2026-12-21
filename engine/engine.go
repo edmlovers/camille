@@ -139,8 +139,7 @@ func (e *Engine) Run(ctx context.Context) error {
 			go func(exec storage.Execution) {
 				defer wg.Done()
 				defer func() { <-sem }()
-
-				e.executeTurn(ctx, exec)
+				e.executeTurn(context.WithoutCancel(ctx), exec)
 			}(c.Execution)
 		}
 	}

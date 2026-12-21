@@ -412,4 +412,53 @@ func Run(t *testing.T, newStore Factory) {
 			t.Fatalf("expected pending with CancelRequested=false, got status=%s cancel=%v", got.Status, got.CancelRequested)
 		}
 	})
+
+	t.Run("ConcurrentSignalVsCommitWaitingRace", func(t *testing.T) {
+		ctx := context.Background()
+		clock := NewManualClock(baseTime)
+		store := newStore(t, clock)
+
+		for i := range 32 {
+			id := "exec-sig-race-" + string(rune('a'+i%26)) + string(rune('0'+i/26))
+			_, _, err := store.CreateExecution(ctx, storage.Execution{ID: id, WorkflowName: "wf"})
+			if err != nil {
+				t.Fatalf("CreateExecution: %v", err)
+			}
+			c, err := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, 10*time.Second, 1)
+			if err != nil || len(c) != 1 {
+				t.Fatalf("claim failed: len=%d err=%v", len(c), err)
+			}
+			ex := c[0].Execution
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				_ = store.DeliverSignal(ctx, id, storage.Signal{ID: "sig-" + id, Name: "go", Payload: []byte(`true`)})
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_, _ = store.CommitTurn(ctx, storage.CommitTurnRequest{
+					ExecutionID:     id,
+					LeaseToken:      ex.LeaseToken,
+					ExpectedVersion: ex.Version,
+					NewStatus:       storage.StatusWaiting,
+					WaitingSignal:   "go",
+				})
+			}()
+			close(start)
+			wg.Wait()
+
+			got, err := store.GetExecution(ctx, id)
+			if err != nil {
+				t.Fatalf("GetExecution: %v", err)
+			}
+			if got.Status != storage.StatusPending {
+				t.Fatalf("lost wakeup in iteration %d: expected StatusPending, got %s", i, got.Status)
+			}
+		}
+	})
 }

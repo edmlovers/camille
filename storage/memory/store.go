@@ -10,11 +10,16 @@ import (
 	"github.com/edmlovers/camille/storage"
 )
 
+type idempotencyKey struct {
+	queue string
+	key   string
+}
+
 type Store struct {
 	mu          sync.Mutex
 	clock       storage.Clock
 	executions  map[string]*storage.Execution
-	idempotency map[string]string
+	idempotency map[idempotencyKey]string
 	journals    map[string][]storage.JournalEvent
 	signals     map[string][]storage.Signal
 	signalIDs   map[string]map[string]struct{}
@@ -27,15 +32,11 @@ func New(clock storage.Clock) *Store {
 	return &Store{
 		clock:       clock,
 		executions:  make(map[string]*storage.Execution),
-		idempotency: make(map[string]string),
+		idempotency: make(map[idempotencyKey]string),
 		journals:    make(map[string][]storage.JournalEvent),
 		signals:     make(map[string][]storage.Signal),
 		signalIDs:   make(map[string]map[string]struct{}),
 	}
-}
-
-func idemKey(queue, key string) string {
-	return queue + "\x00" + key
 }
 
 func cloneTimePtr(t *time.Time) *time.Time {
@@ -92,7 +93,7 @@ func (s *Store) CreateExecution(ctx context.Context, exec storage.Execution) (st
 		exec.Queue = storage.DefaultQueue
 	}
 	if exec.IdempotencyKey != "" {
-		if existingID, ok := s.idempotency[idemKey(exec.Queue, exec.IdempotencyKey)]; ok {
+		if existingID, ok := s.idempotency[idempotencyKey{queue: exec.Queue, key: exec.IdempotencyKey}]; ok {
 			return cloneExecution(s.executions[existingID]), false, nil
 		}
 	}
@@ -119,7 +120,7 @@ func (s *Store) CreateExecution(ctx context.Context, exec storage.Execution) (st
 	stored := exec
 	s.executions[exec.ID] = &stored
 	if exec.IdempotencyKey != "" {
-		s.idempotency[idemKey(exec.Queue, exec.IdempotencyKey)] = exec.ID
+		s.idempotency[idempotencyKey{queue: exec.Queue, key: exec.IdempotencyKey}] = exec.ID
 	}
 	return cloneExecution(&stored), true, nil
 }
@@ -241,11 +242,11 @@ func (s *Store) RenewLease(ctx context.Context, execID string, leaseToken int64,
 	if !ok {
 		return storage.ErrNotFound
 	}
-	if exec.Status == storage.StatusCanceled || exec.CancelRequested {
-		return storage.ErrExecutionCanceled
-	}
 	if exec.Status != storage.StatusRunning || exec.LeaseToken != leaseToken {
 		return storage.ErrStaleLease
+	}
+	if exec.CancelRequested {
+		return storage.ErrExecutionCanceled
 	}
 
 	now := s.clock.Now()
@@ -401,7 +402,7 @@ func (s *Store) DeliverSignal(ctx context.Context, execID string, sig storage.Si
 	s.signals[execID] = append(s.signals[execID], cp)
 	s.signalIDs[execID][sig.ID] = struct{}{}
 
-	if exec.Status == storage.StatusWaiting && (exec.WaitingSignal == sig.Name || exec.WaitingSignal == "") {
+	if exec.Status == storage.StatusWaiting && exec.WaitingSignal != "" && exec.WaitingSignal == sig.Name {
 		exec.Status = storage.StatusPending
 		exec.WakeupAt = nil
 		exec.WaitingSignal = ""

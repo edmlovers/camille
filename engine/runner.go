@@ -114,6 +114,18 @@ func (w *WorkflowContext) checkpoint(events []storage.JournalEvent, consumeSigID
 	w.cursor = len(w.journal)
 }
 
+func (w *WorkflowContext) abortMismatch(ev storage.JournalEvent, actualType storage.EventType, actualKey string, detail string) {
+	panic(abortDeterminism{err: &DeterminismError{
+		ExecutionID:  w.exec.ID,
+		Seq:          ev.Seq,
+		ExpectedType: ev.Type,
+		ExpectedKey:  ev.StepKey,
+		ActualType:   actualType,
+		ActualKey:    actualKey,
+		Detail:       detail,
+	}})
+}
+
 func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]byte, error), opts StepOptions) ([]byte, error) {
 	if stepKey == "" {
 		panic(abortDeterminism{err: &DeterminismError{
@@ -128,14 +140,7 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 	for w.cursor < len(w.journal) && w.journal[w.cursor].Type == storage.EventStepRetryScheduled {
 		ev := w.journal[w.cursor]
 		if ev.StepKey != stepKey {
-			panic(abortDeterminism{err: &DeterminismError{
-				ExecutionID:  w.exec.ID,
-				Seq:          ev.Seq,
-				ExpectedType: ev.Type,
-				ExpectedKey:  ev.StepKey,
-				ActualType:   storage.EventStepCompleted,
-				ActualKey:    stepKey,
-			}})
+			w.abortMismatch(ev, storage.EventStepCompleted, stepKey, "")
 		}
 		priorAttempts = ev.Attempt
 		w.cursor++
@@ -146,41 +151,20 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 		switch ev.Type {
 		case storage.EventStepCompleted:
 			if ev.StepKey != stepKey {
-				panic(abortDeterminism{err: &DeterminismError{
-					ExecutionID:  w.exec.ID,
-					Seq:          ev.Seq,
-					ExpectedType: ev.Type,
-					ExpectedKey:  ev.StepKey,
-					ActualType:   storage.EventStepCompleted,
-					ActualKey:    stepKey,
-				}})
+				w.abortMismatch(ev, storage.EventStepCompleted, stepKey, "")
 			}
 			w.cursor++
 			return ev.Payload, nil
 
 		case storage.EventStepFailed:
 			if ev.StepKey != stepKey {
-				panic(abortDeterminism{err: &DeterminismError{
-					ExecutionID:  w.exec.ID,
-					Seq:          ev.Seq,
-					ExpectedType: ev.Type,
-					ExpectedKey:  ev.StepKey,
-					ActualType:   storage.EventStepFailed,
-					ActualKey:    stepKey,
-				}})
+				w.abortMismatch(ev, storage.EventStepFailed, stepKey, "")
 			}
 			w.cursor++
 			return nil, &StepError{StepKey: stepKey, Message: ev.Error}
 
 		default:
-			panic(abortDeterminism{err: &DeterminismError{
-				ExecutionID:  w.exec.ID,
-				Seq:          ev.Seq,
-				ExpectedType: ev.Type,
-				ExpectedKey:  ev.StepKey,
-				ActualType:   storage.EventStepCompleted,
-				ActualKey:    stepKey,
-			}})
+			w.abortMismatch(ev, storage.EventStepCompleted, stepKey, "")
 		}
 	}
 
@@ -249,7 +233,7 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 		CreatedAt:   w.clock.Now(),
 	}
 	w.checkpoint([]storage.JournalEvent{ev}, "", 0)
-	return nil, err
+	return nil, &StepError{StepKey: stepKey, Message: err.Error()}
 }
 
 func (w *WorkflowContext) Sleep(d time.Duration) {
@@ -258,14 +242,7 @@ func (w *WorkflowContext) Sleep(d time.Duration) {
 	if w.cursor < len(w.journal) {
 		ev := w.journal[w.cursor]
 		if ev.Type != storage.EventSleepScheduled {
-			panic(abortDeterminism{err: &DeterminismError{
-				ExecutionID:  w.exec.ID,
-				Seq:          ev.Seq,
-				ExpectedType: ev.Type,
-				ExpectedKey:  ev.StepKey,
-				ActualType:   storage.EventSleepScheduled,
-				ActualKey:    key,
-			}})
+			w.abortMismatch(ev, storage.EventSleepScheduled, key, "")
 		}
 		wakeupAt := *ev.WakeupAt
 		w.cursor++
@@ -273,14 +250,7 @@ func (w *WorkflowContext) Sleep(d time.Duration) {
 		if w.cursor < len(w.journal) {
 			nextEv := w.journal[w.cursor]
 			if nextEv.Type != storage.EventSleepCompleted {
-				panic(abortDeterminism{err: &DeterminismError{
-					ExecutionID:  w.exec.ID,
-					Seq:          nextEv.Seq,
-					ExpectedType: nextEv.Type,
-					ExpectedKey:  nextEv.StepKey,
-					ActualType:   storage.EventSleepCompleted,
-					ActualKey:    ev.StepKey,
-				}})
+				w.abortMismatch(nextEv, storage.EventSleepCompleted, ev.StepKey, "")
 			}
 			w.cursor++
 			return
@@ -358,14 +328,7 @@ func (w *WorkflowContext) WaitForEvent(signalName string, timeout time.Duration)
 	if w.cursor < len(w.journal) {
 		ev := w.journal[w.cursor]
 		if ev.Type != storage.EventWaitSignal || ev.StepKey != signalName {
-			panic(abortDeterminism{err: &DeterminismError{
-				ExecutionID:  w.exec.ID,
-				Seq:          ev.Seq,
-				ExpectedType: ev.Type,
-				ExpectedKey:  ev.StepKey,
-				ActualType:   storage.EventWaitSignal,
-				ActualKey:    signalName,
-			}})
+			w.abortMismatch(ev, storage.EventWaitSignal, signalName, "")
 		}
 		deadline := ev.WakeupAt
 		w.cursor++
@@ -375,39 +338,18 @@ func (w *WorkflowContext) WaitForEvent(signalName string, timeout time.Duration)
 			switch nextEv.Type {
 			case storage.EventSignalReceived:
 				if nextEv.StepKey != signalName {
-					panic(abortDeterminism{err: &DeterminismError{
-						ExecutionID:  w.exec.ID,
-						Seq:          nextEv.Seq,
-						ExpectedType: nextEv.Type,
-						ExpectedKey:  nextEv.StepKey,
-						ActualType:   storage.EventSignalReceived,
-						ActualKey:    signalName,
-					}})
+					w.abortMismatch(nextEv, storage.EventSignalReceived, signalName, "")
 				}
 				w.cursor++
 				return nextEv.Payload, nil
 			case storage.EventSignalTimedOut:
 				if nextEv.StepKey != signalName {
-					panic(abortDeterminism{err: &DeterminismError{
-						ExecutionID:  w.exec.ID,
-						Seq:          nextEv.Seq,
-						ExpectedType: nextEv.Type,
-						ExpectedKey:  nextEv.StepKey,
-						ActualType:   storage.EventSignalTimedOut,
-						ActualKey:    signalName,
-					}})
+					w.abortMismatch(nextEv, storage.EventSignalTimedOut, signalName, "")
 				}
 				w.cursor++
 				return nil, ErrTimeout
 			default:
-				panic(abortDeterminism{err: &DeterminismError{
-					ExecutionID:  w.exec.ID,
-					Seq:          nextEv.Seq,
-					ExpectedType: nextEv.Type,
-					ExpectedKey:  nextEv.StepKey,
-					ActualType:   storage.EventSignalReceived,
-					ActualKey:    signalName,
-				}})
+				w.abortMismatch(nextEv, storage.EventSignalReceived, signalName, "")
 			}
 		}
 
@@ -518,44 +460,21 @@ func (w *WorkflowContext) Version(changeID string, minSupported, maxSupported in
 	if w.cursor < len(w.journal) {
 		ev := w.journal[w.cursor]
 		if ev.Type != storage.EventVersionMarker || ev.StepKey != changeID {
-			panic(abortDeterminism{err: &DeterminismError{
-				ExecutionID:  w.exec.ID,
-				Seq:          ev.Seq,
-				ExpectedType: ev.Type,
-				ExpectedKey:  ev.StepKey,
-				ActualType:   storage.EventVersionMarker,
-				ActualKey:    changeID,
-			}})
+			w.abortMismatch(ev, storage.EventVersionMarker, changeID, "")
 		}
 		var recorded int
 		if err := json.Unmarshal(ev.Payload, &recorded); err != nil {
-			panic(abortDeterminism{err: &DeterminismError{
-				ExecutionID:  w.exec.ID,
-				Seq:          ev.Seq,
-				ExpectedType: ev.Type,
-				ExpectedKey:  ev.StepKey,
-				ActualType:   storage.EventVersionMarker,
-				ActualKey:    changeID,
-				Detail:       fmt.Sprintf("corrupt version payload: %v", err),
-			}})
+			w.abortMismatch(ev, storage.EventVersionMarker, changeID, fmt.Sprintf("corrupt version payload: %v", err))
 		}
 		if recorded < minSupported || recorded > maxSupported {
-			panic(abortDeterminism{err: &DeterminismError{
-				ExecutionID:  w.exec.ID,
-				Seq:          ev.Seq,
-				ExpectedType: ev.Type,
-				ExpectedKey:  ev.StepKey,
-				ActualType:   storage.EventVersionMarker,
-				ActualKey:    changeID,
-				Detail:       fmt.Sprintf("recorded version %d outside supported range [%d, %d]", recorded, minSupported, maxSupported),
-			}})
+			w.abortMismatch(ev, storage.EventVersionMarker, changeID, fmt.Sprintf("recorded version %d outside supported range [%d, %d]", recorded, minSupported, maxSupported))
 		}
 		w.cursor++
 		return recorded
 	}
 
 	if w.replayOnly {
-		return maxSupported
+		panic(suspendReplayDone{})
 	}
 
 	payload, _ := json.Marshal(maxSupported)
