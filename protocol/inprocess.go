@@ -30,6 +30,15 @@ func (t *InProcessTransport) wake(queue string) {
 	}
 }
 
+func (t *InProcessTransport) wakeByExecID(ctx context.Context, execID string) {
+	if t.onWake == nil {
+		return
+	}
+	if exec, err := t.store.GetExecution(ctx, execID); err == nil {
+		t.wake(exec.Queue)
+	}
+}
+
 func generateID() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
@@ -82,9 +91,7 @@ func (t *InProcessTransport) CommitTurn(ctx context.Context, req storage.CommitT
 		return storage.CommitTurnResult{}, err
 	}
 	if res.WokenBySignal {
-		if exec, gerr := t.store.GetExecution(ctx, req.ExecutionID); gerr == nil {
-			t.wake(exec.Queue)
-		}
+		t.wakeByExecID(ctx, req.ExecutionID)
 	}
 	return res, nil
 }
@@ -96,9 +103,7 @@ func (t *InProcessTransport) DeliverSignal(ctx context.Context, execID string, s
 	if err := t.store.DeliverSignal(ctx, execID, sig); err != nil {
 		return err
 	}
-	if exec, err := t.store.GetExecution(ctx, execID); err == nil {
-		t.wake(exec.Queue)
-	}
+	t.wakeByExecID(ctx, execID)
 	return nil
 }
 
@@ -114,9 +119,7 @@ func (t *InProcessTransport) RetryExecution(ctx context.Context, execID string) 
 	if err := t.store.RetryExecution(ctx, execID); err != nil {
 		return err
 	}
-	if exec, err := t.store.GetExecution(ctx, execID); err == nil {
-		t.wake(exec.Queue)
-	}
+	t.wakeByExecID(ctx, execID)
 	return nil
 }
 

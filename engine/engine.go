@@ -261,6 +261,13 @@ func (e *Engine) executeTurn(parentCtx context.Context, exec storage.Execution) 
 		staleLease:   &staleLease,
 	}
 
+	commit := func(req storage.CommitTurnRequest) (storage.CommitTurnResult, error) {
+		req.ExecutionID = exec.ID
+		req.LeaseToken = exec.LeaseToken
+		req.ExpectedVersion = wctx.version
+		return e.proto.CommitTurn(parentCtx, req)
+	}
+
 	var (
 		finalStatus = storage.StatusRunning
 		finalErr    error
@@ -273,14 +280,11 @@ func (e *Engine) executeTurn(parentCtx context.Context, exec storage.Execution) 
 				switch v := r.(type) {
 				case suspendWait:
 					finalStatus = storage.StatusWaiting
-					res, cerr := e.proto.CommitTurn(parentCtx, storage.CommitTurnRequest{
-						ExecutionID:     exec.ID,
-						LeaseToken:      exec.LeaseToken,
-						ExpectedVersion: wctx.version,
-						NewStatus:       storage.StatusWaiting,
-						WakeupAt:        v.wakeupAt,
-						WaitingSignal:   v.waitingSignal,
-						Events:          v.events,
+					res, cerr := commit(storage.CommitTurnRequest{
+						NewStatus:     storage.StatusWaiting,
+						WakeupAt:      v.wakeupAt,
+						WaitingSignal: v.waitingSignal,
+						Events:        v.events,
 					})
 					if cerr != nil && !errors.Is(cerr, storage.ErrStaleLease) {
 						finalErr = cerr
@@ -292,13 +296,10 @@ func (e *Engine) executeTurn(parentCtx context.Context, exec storage.Execution) 
 				case suspendRetry:
 					finalStatus = storage.StatusPending
 					wakeup := v.wakeupAt
-					_, cerr := e.proto.CommitTurn(parentCtx, storage.CommitTurnRequest{
-						ExecutionID:     exec.ID,
-						LeaseToken:      exec.LeaseToken,
-						ExpectedVersion: wctx.version,
-						NewStatus:       storage.StatusPending,
-						WakeupAt:        &wakeup,
-						Events:          []storage.JournalEvent{v.event},
+					_, cerr := commit(storage.CommitTurnRequest{
+						NewStatus: storage.StatusPending,
+						WakeupAt:  &wakeup,
+						Events:    []storage.JournalEvent{v.event},
 					})
 					if cerr != nil && !errors.Is(cerr, storage.ErrStaleLease) {
 						finalErr = cerr
@@ -307,11 +308,8 @@ func (e *Engine) executeTurn(parentCtx context.Context, exec storage.Execution) 
 
 				case suspendCancel:
 					finalStatus = storage.StatusCanceled
-					_, cerr := e.proto.CommitTurn(parentCtx, storage.CommitTurnRequest{
-						ExecutionID:     exec.ID,
-						LeaseToken:      exec.LeaseToken,
-						ExpectedVersion: wctx.version,
-						NewStatus:       storage.StatusCanceled,
+					_, cerr := commit(storage.CommitTurnRequest{
+						NewStatus: storage.StatusCanceled,
 					})
 					if cerr != nil && !errors.Is(cerr, storage.ErrStaleLease) {
 						finalErr = cerr
@@ -325,23 +323,17 @@ func (e *Engine) executeTurn(parentCtx context.Context, exec storage.Execution) 
 				case abortDeterminism:
 					finalStatus = storage.StatusFailed
 					finalErr = v.err
-					_, _ = e.proto.CommitTurn(parentCtx, storage.CommitTurnRequest{
-						ExecutionID:     exec.ID,
-						LeaseToken:      exec.LeaseToken,
-						ExpectedVersion: wctx.version,
-						NewStatus:       storage.StatusFailed,
-						Error:           v.err.Error(),
+					_, _ = commit(storage.CommitTurnRequest{
+						NewStatus: storage.StatusFailed,
+						Error:     v.err.Error(),
 					})
 
 				default:
 					finalStatus = storage.StatusFailed
 					finalErr = fmt.Errorf("workflow panic: %v", r)
-					_, _ = e.proto.CommitTurn(parentCtx, storage.CommitTurnRequest{
-						ExecutionID:     exec.ID,
-						LeaseToken:      exec.LeaseToken,
-						ExpectedVersion: wctx.version,
-						NewStatus:       storage.StatusFailed,
-						Error:           finalErr.Error(),
+					_, _ = commit(storage.CommitTurnRequest{
+						NewStatus: storage.StatusFailed,
+						Error:     finalErr.Error(),
 					})
 				}
 			}
@@ -359,12 +351,9 @@ func (e *Engine) executeTurn(parentCtx context.Context, exec storage.Execution) 
 		if wfErr != nil {
 			finalStatus = storage.StatusFailed
 			finalErr = wfErr
-			_, cerr := e.proto.CommitTurn(parentCtx, storage.CommitTurnRequest{
-				ExecutionID:     exec.ID,
-				LeaseToken:      exec.LeaseToken,
-				ExpectedVersion: wctx.version,
-				NewStatus:       storage.StatusFailed,
-				Error:           wfErr.Error(),
+			_, cerr := commit(storage.CommitTurnRequest{
+				NewStatus: storage.StatusFailed,
+				Error:     wfErr.Error(),
 			})
 			if cerr != nil && !errors.Is(cerr, storage.ErrStaleLease) {
 				logger.Error("camille: commit failed status error", "error", cerr)
@@ -373,12 +362,9 @@ func (e *Engine) executeTurn(parentCtx context.Context, exec storage.Execution) 
 		}
 
 		finalStatus = storage.StatusCompleted
-		_, cerr := e.proto.CommitTurn(parentCtx, storage.CommitTurnRequest{
-			ExecutionID:     exec.ID,
-			LeaseToken:      exec.LeaseToken,
-			ExpectedVersion: wctx.version,
-			NewStatus:       storage.StatusCompleted,
-			Output:          out,
+		_, cerr := commit(storage.CommitTurnRequest{
+			NewStatus: storage.StatusCompleted,
+			Output:    out,
 		})
 		if cerr != nil && !errors.Is(cerr, storage.ErrStaleLease) {
 			finalErr = cerr
