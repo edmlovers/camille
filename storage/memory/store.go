@@ -282,16 +282,16 @@ func (s *Store) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (
 	}
 
 	consumeIdx := -1
-	if req.ConsumeSignalID != "" {
+	if req.ConsumeSignal != nil && req.ConsumeSignal.ID != "" {
 		sigs := s.signals[req.ExecutionID]
 		for i := range sigs {
-			if sigs[i].ID == req.ConsumeSignalID && sigs[i].ConsumedSeq == 0 {
+			if sigs[i].ID == req.ConsumeSignal.ID && sigs[i].ConsumedSeq == 0 {
 				consumeIdx = i
 				break
 			}
 		}
 		if consumeIdx < 0 {
-			return storage.CommitTurnResult{}, fmt.Errorf("%w: signal %q not found or already consumed", storage.ErrInvalidTransition, req.ConsumeSignalID)
+			return storage.CommitTurnResult{}, fmt.Errorf("%w: signal %q not found or already consumed", storage.ErrInvalidTransition, req.ConsumeSignal.ID)
 		}
 	}
 
@@ -307,7 +307,7 @@ func (s *Store) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (
 	}
 
 	if consumeIdx >= 0 {
-		s.signals[req.ExecutionID][consumeIdx].ConsumedSeq = req.ConsumeSignalSeq
+		s.signals[req.ExecutionID][consumeIdx].ConsumedSeq = req.ConsumeSignal.Seq
 	}
 
 	wokenBySignal := false

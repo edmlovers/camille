@@ -83,20 +83,24 @@ type ClaimedExecution struct {
 	Execution Execution
 }
 
+type SignalConsumption struct {
+	ID  string
+	Seq int64
+}
+
 type CommitTurnRequest struct {
-	ExecutionID      string
-	LeaseToken       int64
-	ExpectedVersion  int64
-	NewStatus        ExecutionStatus
-	KeepLease        bool
-	LeaseTTL         time.Duration
-	WakeupAt         *time.Time
-	WaitingSignal    string
-	Output           []byte
-	Error            string
-	Events           []JournalEvent
-	ConsumeSignalID  string
-	ConsumeSignalSeq int64
+	ExecutionID     string
+	LeaseToken      int64
+	ExpectedVersion int64
+	NewStatus       ExecutionStatus
+	KeepLease       bool
+	LeaseTTL        time.Duration
+	WakeupAt        *time.Time
+	WaitingSignal   string
+	Output          []byte
+	Error           string
+	Events          []JournalEvent
+	ConsumeSignal   *SignalConsumption
 }
 
 type CommitTurnResult struct {

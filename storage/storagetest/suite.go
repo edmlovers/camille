@@ -357,14 +357,13 @@ func Run(t *testing.T, newStore Factory) {
 		}
 
 		_, err = store.CommitTurn(ctx, storage.CommitTurnRequest{
-			ExecutionID:      "exec-sig",
-			LeaseToken:       c2[0].Execution.LeaseToken,
-			ExpectedVersion:  c2[0].Execution.Version,
-			NewStatus:        storage.StatusRunning,
-			KeepLease:        true,
-			LeaseTTL:         10 * time.Second,
-			ConsumeSignalID:  "s1",
-			ConsumeSignalSeq: 1,
+			ExecutionID:     "exec-sig",
+			LeaseToken:      c2[0].Execution.LeaseToken,
+			ExpectedVersion: c2[0].Execution.Version,
+			NewStatus:       storage.StatusRunning,
+			KeepLease:       true,
+			LeaseTTL:        10 * time.Second,
+			ConsumeSignal:   &storage.SignalConsumption{ID: "s1", Seq: 1},
 			Events: []storage.JournalEvent{
 				{Seq: 1, Type: storage.EventSignalReceived, StepKey: "paid", Payload: []byte(`1`)},
 			},

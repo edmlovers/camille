@@ -69,10 +69,6 @@ func (w *WorkflowContext) Logger() *slog.Logger {
 	return w.logger
 }
 
-func (w *WorkflowContext) Now() time.Time {
-	return w.clock.Now()
-}
-
 func (w *WorkflowContext) nextSeq() int64 {
 	return int64(len(w.journal)) + 1
 }
@@ -86,18 +82,17 @@ func (w *WorkflowContext) checkAborted() {
 	}
 }
 
-func (w *WorkflowContext) checkpoint(events []storage.JournalEvent, consumeSigID string, consumeSigSeq int64) {
+func (w *WorkflowContext) checkpoint(events []storage.JournalEvent, consume *storage.SignalConsumption) {
 	w.checkAborted()
 	res, err := w.proto.CommitTurn(w.ctx, storage.CommitTurnRequest{
-		ExecutionID:      w.exec.ID,
-		LeaseToken:       w.exec.LeaseToken,
-		ExpectedVersion:  w.version,
-		NewStatus:        storage.StatusRunning,
-		KeepLease:        true,
-		LeaseTTL:         w.leaseTTL,
-		Events:           events,
-		ConsumeSignalID:  consumeSigID,
-		ConsumeSignalSeq: consumeSigSeq,
+		ExecutionID:     w.exec.ID,
+		LeaseToken:      w.exec.LeaseToken,
+		ExpectedVersion: w.version,
+		NewStatus:       storage.StatusRunning,
+		KeepLease:       true,
+		LeaseTTL:        w.leaseTTL,
+		Events:          events,
+		ConsumeSignal:   consume,
 	})
 	if err != nil {
 		if errors.Is(err, storage.ErrStaleLease) {
@@ -199,7 +194,7 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 			Payload:     payload,
 			CreatedAt:   w.clock.Now(),
 		}
-		w.checkpoint([]storage.JournalEvent{ev}, "", 0)
+		w.checkpoint([]storage.JournalEvent{ev}, nil)
 		return payload, nil
 	}
 
@@ -232,7 +227,7 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 		Error:       err.Error(),
 		CreatedAt:   w.clock.Now(),
 	}
-	w.checkpoint([]storage.JournalEvent{ev}, "", 0)
+	w.checkpoint([]storage.JournalEvent{ev}, nil)
 	return nil, &StepError{StepKey: stepKey, Message: err.Error()}
 }
 
@@ -268,7 +263,7 @@ func (w *WorkflowContext) Sleep(d time.Duration) {
 				StepKey:     ev.StepKey,
 				CreatedAt:   w.clock.Now(),
 			}
-			w.checkpoint([]storage.JournalEvent{doneEv}, "", 0)
+			w.checkpoint([]storage.JournalEvent{doneEv}, nil)
 			return
 		}
 
@@ -296,7 +291,7 @@ func (w *WorkflowContext) Sleep(d time.Duration) {
 			StepKey:     key,
 			CreatedAt:   now,
 		}
-		w.checkpoint([]storage.JournalEvent{schedEv, doneEv}, "", 0)
+		w.checkpoint([]storage.JournalEvent{schedEv, doneEv}, nil)
 		return
 	}
 
@@ -371,7 +366,7 @@ func (w *WorkflowContext) WaitForEvent(signalName string, timeout time.Duration)
 				Payload:     sigs[0].Payload,
 				CreatedAt:   w.clock.Now(),
 			}
-			w.checkpoint([]storage.JournalEvent{recvEv}, sigs[0].ID, seq)
+			w.checkpoint([]storage.JournalEvent{recvEv}, &storage.SignalConsumption{ID: sigs[0].ID, Seq: seq})
 			return sigs[0].Payload, nil
 		}
 
@@ -383,7 +378,7 @@ func (w *WorkflowContext) WaitForEvent(signalName string, timeout time.Duration)
 				StepKey:     signalName,
 				CreatedAt:   w.clock.Now(),
 			}
-			w.checkpoint([]storage.JournalEvent{timeoutEv}, "", 0)
+			w.checkpoint([]storage.JournalEvent{timeoutEv}, nil)
 			return nil, ErrTimeout
 		}
 
@@ -427,7 +422,7 @@ func (w *WorkflowContext) WaitForEvent(signalName string, timeout time.Duration)
 			Payload:     sigs[0].Payload,
 			CreatedAt:   now,
 		}
-		w.checkpoint([]storage.JournalEvent{waitEv, recvEv}, sigs[0].ID, seq2)
+		w.checkpoint([]storage.JournalEvent{waitEv, recvEv}, &storage.SignalConsumption{ID: sigs[0].ID, Seq: seq2})
 		return sigs[0].Payload, nil
 	}
 
@@ -486,6 +481,6 @@ func (w *WorkflowContext) Version(changeID string, minSupported, maxSupported in
 		Payload:     payload,
 		CreatedAt:   w.clock.Now(),
 	}
-	w.checkpoint([]storage.JournalEvent{ev}, "", 0)
+	w.checkpoint([]storage.JournalEvent{ev}, nil)
 	return maxSupported
 }

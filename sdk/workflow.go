@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"time"
 
 	"github.com/edmlovers/camille/engine"
 )
@@ -34,8 +33,6 @@ func (c *Context) Context() context.Context { return c.wctx.Context() }
 func (c *Context) ExecutionID() string { return c.wctx.ExecutionID() }
 
 func (c *Context) WorkflowName() string { return c.wctx.WorkflowName() }
-
-func (c *Context) Now() time.Time { return c.wctx.Now() }
 
 func (c *Context) Logger() *slog.Logger { return c.wctx.Logger() }
 
