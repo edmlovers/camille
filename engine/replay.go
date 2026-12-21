@@ -8,15 +8,12 @@ import (
 	"github.com/edmlovers/camille/storage"
 )
 
-// ReplayResult reports the outcome of a pure local determinism replay.
 type ReplayResult struct {
-	Completed bool
-	Output    []byte
+	Completed   bool
+	Output      []byte
 	WorkflowErr error
 }
 
-// Replay runs wf against a static journal without touching storage.
-// It returns a *DeterminismError if the workflow code diverges from the recorded journal.
 func Replay(ctx context.Context, execID string, wf WorkflowFunc, input []byte, journal []storage.JournalEvent, clock storage.Clock, codec Codec) (res ReplayResult, err error) {
 	if clock == nil {
 		clock = storage.RealClock{}
@@ -40,7 +37,7 @@ func Replay(ctx context.Context, execID string, wf WorkflowFunc, input []byte, j
 		if r := recover(); r != nil {
 			switch v := r.(type) {
 			case suspendReplayDone:
-				// Reached end of recorded journal cleanly with no divergence.
+
 				err = nil
 			case abortDeterminism:
 				err = v.err

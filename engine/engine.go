@@ -13,7 +13,6 @@ import (
 	"github.com/edmlovers/camille/storage"
 )
 
-// Config configures an Engine instance.
 type Config struct {
 	WorkerID       string
 	Queue          string
@@ -58,8 +57,6 @@ func (c *Config) withDefaults() Config {
 	return out
 }
 
-// Engine coordinates workflow registration, worker polling, lease heartbeats,
-// and turn execution over an EngineProtocol.
 type Engine struct {
 	cfg    Config
 	proto  protocol.EngineProtocol
@@ -69,7 +66,6 @@ type Engine struct {
 	workflows map[string]WorkflowFunc
 }
 
-// New constructs an Engine bound to proto.
 func New(proto protocol.EngineProtocol, cfg Config) *Engine {
 	return &Engine{
 		cfg:       cfg.withDefaults(),
@@ -79,8 +75,6 @@ func New(proto protocol.EngineProtocol, cfg Config) *Engine {
 	}
 }
 
-// NewEmbedded is a convenience constructor that wires an InProcessTransport to store
-// with an in-process wake notification channel connected directly to the Engine.
 func NewEmbedded(store storage.Store, cfg Config) *Engine {
 	var eng *Engine
 	transport := protocol.NewInProcessTransport(store, func(queue string) {
@@ -92,7 +86,6 @@ func NewEmbedded(store storage.Store, cfg Config) *Engine {
 	return eng
 }
 
-// Notify wakes the worker polling loop immediately (non-blocking).
 func (e *Engine) Notify() {
 	select {
 	case e.wakeCh <- struct{}{}:
@@ -100,19 +93,14 @@ func (e *Engine) Notify() {
 	}
 }
 
-// Protocol returns the underlying EngineProtocol.
 func (e *Engine) Protocol() protocol.EngineProtocol { return e.proto }
 
-// Clock returns the Engine's injected Clock.
 func (e *Engine) Clock() storage.Clock { return e.cfg.Clock }
 
-// Codec returns the Engine's payload Codec.
 func (e *Engine) Codec() Codec { return e.cfg.Codec }
 
-// Queue returns the queue this Engine polls.
 func (e *Engine) Queue() string { return e.cfg.Queue }
 
-// Register binds a workflow name to its handler function.
 func (e *Engine) Register(name string, fn WorkflowFunc) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -126,8 +114,6 @@ func (e *Engine) lookup(name string) (WorkflowFunc, bool) {
 	return fn, ok
 }
 
-// Run starts the worker loop and blocks until ctx is canceled, then waits
-// for all in-flight turns to finish cleanly (graceful shutdown).
 func (e *Engine) Run(ctx context.Context) error {
 	sem := make(chan struct{}, e.cfg.MaxConcurrency)
 	var wg sync.WaitGroup
@@ -153,14 +139,12 @@ func (e *Engine) Run(ctx context.Context) error {
 			go func(exec storage.Execution) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				// Use a detached context with a short grace window on shutdown?
-				// Here we pass ctx so cooperative cancellation / shutdown propagates.
+
 				e.executeTurn(ctx, exec)
 			}(c.Execution)
 		}
 	}
 
-	// Initial poll immediately on startup.
 	claimAndDispatch()
 
 	for {
@@ -176,9 +160,6 @@ func (e *Engine) Run(ctx context.Context) error {
 	}
 }
 
-// ProcessOnce claims up to limit runnable executions and executes their turns
-// synchronously. Returns the number of turns processed. Useful for deterministic
-// virtual-clock testing in durabletest.
 func (e *Engine) ProcessOnce(ctx context.Context, limit int) (int, error) {
 	if limit <= 0 {
 		limit = e.cfg.MaxConcurrency
@@ -226,7 +207,6 @@ func (e *Engine) executeTurn(parentCtx context.Context, exec storage.Execution) 
 	var execCanceled atomic.Bool
 	var staleLease atomic.Bool
 
-	// Start lease renewal heartbeat goroutine at leaseTTL / 3.
 	hbStop := make(chan struct{})
 	hbDone := make(chan struct{})
 	hbInterval := e.cfg.LeaseTTL / 3

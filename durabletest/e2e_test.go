@@ -29,7 +29,6 @@ func TestMultiStepAndMultiDaySleep(t *testing.T) {
 			return "", err
 		}
 
-		// Sleep for 7 days!
 		sdk.Sleep(ctx, 7*24*time.Hour)
 
 		receipt, err := sdk.Step(ctx, "send-receipt", func(context.Context) (string, error) {
@@ -46,7 +45,6 @@ func TestMultiStepAndMultiDaySleep(t *testing.T) {
 	handle := durabletest.Start(h, wf, "ord-42")
 	h.Drain()
 
-	// Should be parked on Sleep after step 1.
 	ex, err := handle.Get(context.Background())
 	if err != nil || ex.Status != storage.StatusWaiting {
 		t.Fatalf("expected waiting on sleep, got status=%s err=%v", ex.Status, err)
@@ -55,14 +53,12 @@ func TestMultiStepAndMultiDaySleep(t *testing.T) {
 		t.Fatalf("unexpected step counts: step1=%d step2=%d", step1Calls.Load(), step2Calls.Load())
 	}
 
-	// Advance 6 days -> still waiting.
 	h.Advance(6 * 24 * time.Hour)
 	ex, _ = handle.Get(context.Background())
 	if ex.Status != storage.StatusWaiting {
 		t.Fatalf("expected still waiting after 6 days, got %s", ex.Status)
 	}
 
-	// Advance 1 more day -> wakes up, replays step 1 from journal (no re-exec), runs step 2.
 	h.Advance(24 * time.Hour)
 	out, err := handle.Result(context.Background())
 	if err != nil {
@@ -94,17 +90,14 @@ func TestWaitForEventBufferedFIFOAndTimeout(t *testing.T) {
 
 		handle := durabletest.Start(h, wf, struct{}{})
 
-		// Deliver first signal BEFORE workflow even runs its first turn (buffered inbox).
 		durabletest.Signal(h, handle.ID, "sig-1", "approval", "alice")
 		h.Drain()
 
-		// Workflow should have consumed "alice" immediately and parked waiting for second signal.
 		ex, _ := handle.Get(context.Background())
 		if ex.Status != storage.StatusWaiting {
 			t.Fatalf("expected waiting for second signal, got %s", ex.Status)
 		}
 
-		// Deliver second signal -> wakes up and completes.
 		durabletest.Signal(h, handle.ID, "sig-2", "approval", "bob")
 		h.Drain()
 
@@ -160,22 +153,22 @@ func TestStepRetryDurableBackoffAndNonRetryable(t *testing.T) {
 		durabletest.Register(h, wf)
 
 		handle := durabletest.Start(h, wf, struct{}{})
-		h.Drain() // attempt 1 fails -> backoff 10s
+		h.Drain()
 		if attempts.Load() != 1 {
 			t.Fatalf("expected 1 attempt, got %d", attempts.Load())
 		}
 
-		h.Advance(9 * time.Second) // still in backoff
+		h.Advance(9 * time.Second)
 		if attempts.Load() != 1 {
 			t.Fatalf("expected still 1 attempt before 10s, got %d", attempts.Load())
 		}
 
-		h.Advance(1 * time.Second) // attempt 2 fails -> backoff 20s
+		h.Advance(1 * time.Second)
 		if attempts.Load() != 2 {
 			t.Fatalf("expected 2 attempts, got %d", attempts.Load())
 		}
 
-		h.Advance(20 * time.Second) // attempt 3 succeeds!
+		h.Advance(20 * time.Second)
 		out, err := handle.Result(context.Background())
 		if err != nil || out != 200 {
 			t.Fatalf("expected 200, got out=%d err=%v", out, err)
@@ -217,7 +210,6 @@ func TestStepRetryDurableBackoffAndNonRetryable(t *testing.T) {
 func TestVersionPrimitiveAndDeterminismReplay(t *testing.T) {
 	h := durabletest.New(t)
 
-	// v1 workflow records version 1, runs step-a, sleeps, then runs step-b.
 	wfV1 := sdk.NewWorkflow("evolving-wf", func(ctx *sdk.Context, _ struct{}) (string, error) {
 		v := sdk.Version(ctx, "tax-calc", 1, 1)
 		if v != 1 {
@@ -236,7 +228,6 @@ func TestVersionPrimitiveAndDeterminismReplay(t *testing.T) {
 	handle := durabletest.Start(h, wfV1, struct{}{})
 	h.Drain()
 
-	// Upgrade worker to v2 (supports min=1, max=2) while execution is parked on Sleep!
 	wfV2 := sdk.NewWorkflow("evolving-wf", func(ctx *sdk.Context, _ struct{}) (string, error) {
 		v := sdk.Version(ctx, "tax-calc", 1, 2)
 		var a string
@@ -260,14 +251,12 @@ func TestVersionPrimitiveAndDeterminismReplay(t *testing.T) {
 		t.Fatalf("expected a1+b2, got out=%q err=%v", out, err)
 	}
 
-	// Export journal to JSON and verify ReplayFromJSON passes with wfV2.
 	exported := h.ExportJSON(handle.ID)
 	res, err := durabletest.ReplayFromJSON(context.Background(), wfV2, exported)
 	if err != nil || !res.Completed {
 		t.Fatalf("expected clean ReplayFromJSON with wfV2, got completed=%v err=%v", res.Completed, err)
 	}
 
-	// Mutated workflow that drops v1 support (min=2) must fail with DeterminismError.
 	wfBroken := sdk.NewWorkflow("evolving-wf", func(ctx *sdk.Context, _ struct{}) (string, error) {
 		_ = sdk.Version(ctx, "tax-calc", 2, 2)
 		return "", nil
@@ -283,7 +272,7 @@ func TestCooperativeCancellationViaHeartbeat(t *testing.T) {
 	store := memory.New(storage.RealClock{})
 	eng := engine.NewEmbedded(store, engine.Config{
 		WorkerID:     "cancel-worker",
-		LeaseTTL:     90 * time.Millisecond, // heartbeat every 30ms
+		LeaseTTL:     90 * time.Millisecond,
 		PollInterval: 10 * time.Millisecond,
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
@@ -320,7 +309,6 @@ func TestCooperativeCancellationViaHeartbeat(t *testing.T) {
 		t.Fatal("timed out waiting for step to start")
 	}
 
-	// Request cancellation while the step is actively running.
 	if err := client.Cancel(context.Background(), handle.ID); err != nil {
 		t.Fatalf("Cancel: %v", err)
 	}
@@ -331,7 +319,6 @@ func TestCooperativeCancellationViaHeartbeat(t *testing.T) {
 		t.Fatal("timed out waiting for cooperative step cancellation")
 	}
 
-	// Wait briefly for CommitTurn(StatusCanceled) to finish.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		ex, _ := handle.Get(context.Background())

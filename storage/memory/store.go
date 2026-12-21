@@ -10,18 +10,16 @@ import (
 	"github.com/edmlovers/camille/storage"
 )
 
-// Store is a thread-safe in-memory implementation of storage.Store.
 type Store struct {
 	mu          sync.Mutex
 	clock       storage.Clock
 	executions  map[string]*storage.Execution
-	idempotency map[string]string // "queue\x00key" -> execID
+	idempotency map[string]string
 	journals    map[string][]storage.JournalEvent
 	signals     map[string][]storage.Signal
-	signalIDs   map[string]map[string]struct{} // execID -> set of signal IDs
+	signalIDs   map[string]map[string]struct{}
 }
 
-// New creates a new in-memory store using the provided clock (or RealClock if nil).
 func New(clock storage.Clock) *Store {
 	if clock == nil {
 		clock = storage.RealClock{}
@@ -142,7 +140,6 @@ func (s *Store) ClaimExecutions(ctx context.Context, workerID string, queue stri
 
 	now := s.clock.Now()
 
-	// Collect candidates deterministically by CreatedAt, then ID.
 	candidates := make([]*storage.Execution, 0, len(s.executions))
 	for _, exec := range s.executions {
 		if exec.Queue != queue {
@@ -188,7 +185,6 @@ func (s *Store) ClaimExecutions(ctx context.Context, workerID string, queue stri
 			continue
 		}
 
-		// Handle expired lease on a canceled execution.
 		if expiredLease && exec.CancelRequested {
 			exec.Status = storage.StatusCanceled
 			exec.LeaseOwner = ""
@@ -200,7 +196,6 @@ func (s *Store) ClaimExecutions(ctx context.Context, workerID string, queue stri
 			continue
 		}
 
-		// Handle crash / poison-pill detection on expired lease.
 		if expiredLease {
 			exec.Attempt++
 			if exec.MaxAttempts > 0 && exec.Attempt >= exec.MaxAttempts {
@@ -276,7 +271,6 @@ func (s *Store) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (
 		return storage.CommitTurnResult{}, storage.ErrStaleLease
 	}
 
-	// Validate contiguous journal sequence numbers before mutating anything.
 	existingEvents := s.journals[req.ExecutionID]
 	expectedSeq := int64(len(existingEvents)) + 1
 	for _, ev := range req.Events {
@@ -286,7 +280,6 @@ func (s *Store) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (
 		expectedSeq++
 	}
 
-	// Validate signal consumption before mutating any state.
 	consumeIdx := -1
 	if req.ConsumeSignalID != "" {
 		sigs := s.signals[req.ExecutionID]
@@ -303,7 +296,6 @@ func (s *Store) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (
 
 	now := s.clock.Now()
 
-	// Append journal events.
 	for _, ev := range req.Events {
 		cp := cloneEvent(ev)
 		cp.ExecutionID = req.ExecutionID
@@ -313,13 +305,10 @@ func (s *Store) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (
 		s.journals[req.ExecutionID] = append(s.journals[req.ExecutionID], cp)
 	}
 
-	// Mark signal consumed if requested.
 	if consumeIdx >= 0 {
 		s.signals[req.ExecutionID][consumeIdx].ConsumedSeq = req.ConsumeSignalSeq
 	}
 
-	// Lost-wakeup prevention: if committing to StatusWaiting for a signal, check
-	// whether an unconsumed signal with that name already arrived in the inbox.
 	wokenBySignal := false
 	newStatus := req.NewStatus
 	wakeupAt := cloneTimePtr(req.WakeupAt)
@@ -337,8 +326,6 @@ func (s *Store) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (
 		}
 	}
 
-	// If cancellation was requested and the caller isn't already finalizing to a terminal state,
-	// honor cancellation when releasing the lease or transitioning to canceled.
 	if exec.CancelRequested && newStatus != storage.StatusCompleted && newStatus != storage.StatusFailed {
 		if newStatus == storage.StatusCanceled || !req.KeepLease {
 			newStatus = storage.StatusCanceled
@@ -396,7 +383,6 @@ func (s *Store) DeliverSignal(ctx context.Context, execID string, sig storage.Si
 		return nil
 	}
 
-	// Idempotent by Signal.ID.
 	if seen, ok := s.signalIDs[execID]; ok {
 		if _, dup := seen[sig.ID]; dup {
 			return nil
@@ -415,7 +401,6 @@ func (s *Store) DeliverSignal(ctx context.Context, execID string, sig storage.Si
 	s.signals[execID] = append(s.signals[execID], cp)
 	s.signalIDs[execID][sig.ID] = struct{}{}
 
-	// Wake waiting execution if it is waiting on this signal (or any signal).
 	if exec.Status == storage.StatusWaiting && (exec.WaitingSignal == sig.Name || exec.WaitingSignal == "") {
 		exec.Status = storage.StatusPending
 		exec.WakeupAt = nil

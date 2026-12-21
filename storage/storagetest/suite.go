@@ -11,35 +11,29 @@ import (
 	"github.com/edmlovers/camille/storage"
 )
 
-// ManualClock is a thread-safe deterministic clock for conformance testing.
 type ManualClock struct {
 	mu  sync.RWMutex
 	now time.Time
 }
 
-// NewManualClock creates a ManualClock anchored at start.
 func NewManualClock(start time.Time) *ManualClock {
 	return &ManualClock{now: start.UTC()}
 }
 
-// Now returns the current virtual time.
 func (c *ManualClock) Now() time.Time {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.now
 }
 
-// Advance moves the virtual clock forward by d.
 func (c *ManualClock) Advance(d time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.now = c.now.Add(d)
 }
 
-// Factory constructs a fresh isolated storage.Store wired to the given clock.
 type Factory func(t *testing.T, clock storage.Clock) storage.Store
 
-// Run executes the full storage conformance test suite against newStore.
 func Run(t *testing.T, newStore Factory) {
 	t.Helper()
 
@@ -67,7 +61,6 @@ func Run(t *testing.T, newStore Factory) {
 			t.Fatalf("unexpected initial state: status=%s version=%d", exec1.Status, exec1.Version)
 		}
 
-		// Duplicate (queue, idempotency_key) returns existing execution safely.
 		execDup, created, err := store.CreateExecution(ctx, storage.Execution{
 			ID:             "exec-2",
 			WorkflowName:   "order",
@@ -85,7 +78,6 @@ func Run(t *testing.T, newStore Factory) {
 			t.Fatalf("expected existing ID exec-1, got %s", execDup.ID)
 		}
 
-		// Same idempotency key on a different queue creates a new execution.
 		execOtherQ, created, err := store.CreateExecution(ctx, storage.Execution{
 			ID:             "exec-3",
 			WorkflowName:   "order",
@@ -159,14 +151,12 @@ func Run(t *testing.T, newStore Factory) {
 		tok1 := c1[0].Execution.LeaseToken
 		ver1 := c1[0].Execution.Version
 
-		// Before lease expiry, worker-b cannot claim it.
 		clock.Advance(5 * time.Second)
 		cNone, err := store.ClaimExecutions(ctx, "worker-b", storage.DefaultQueue, 10*time.Second, 1)
 		if err != nil || len(cNone) != 0 {
 			t.Fatalf("expected 0 claimed before expiry, got %d err=%v", len(cNone), err)
 		}
 
-		// After lease expiry, worker-b steals lease with incremented LeaseToken.
 		clock.Advance(6 * time.Second)
 		c2, err := store.ClaimExecutions(ctx, "worker-b", storage.DefaultQueue, 10*time.Second, 1)
 		if err != nil || len(c2) != 1 {
@@ -178,7 +168,6 @@ func Run(t *testing.T, newStore Factory) {
 			t.Fatalf("expected LeaseToken to increment: tok1=%d tok2=%d", tok1, tok2)
 		}
 
-		// Zombie worker-a is rejected by both RenewLease and CommitTurn.
 		if err := store.RenewLease(ctx, "exec-fence", tok1, 10*time.Second); !errors.Is(err, storage.ErrStaleLease) {
 			t.Fatalf("expected ErrStaleLease on zombie RenewLease, got %v", err)
 		}
@@ -192,7 +181,6 @@ func Run(t *testing.T, newStore Factory) {
 			t.Fatalf("expected ErrStaleLease on zombie CommitTurn, got %v", err)
 		}
 
-		// Worker-b commits cleanly.
 		_, err = store.CommitTurn(ctx, storage.CommitTurnRequest{
 			ExecutionID:     "exec-fence",
 			LeaseToken:      tok2,
@@ -214,7 +202,6 @@ func Run(t *testing.T, newStore Factory) {
 		claimed, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, 30*time.Second, 1)
 		ex := claimed[0].Execution
 
-		// Checkpoint step 1 while keeping lease.
 		res1, err := store.CommitTurn(ctx, storage.CommitTurnRequest{
 			ExecutionID:     ex.ID,
 			LeaseToken:      ex.LeaseToken,
@@ -233,7 +220,6 @@ func Run(t *testing.T, newStore Factory) {
 			t.Fatalf("expected version %d, got %d", ex.Version+1, res1.NewVersion)
 		}
 
-		// Stale version fails CAS.
 		_, err = store.CommitTurn(ctx, storage.CommitTurnRequest{
 			ExecutionID:     ex.ID,
 			LeaseToken:      ex.LeaseToken,
@@ -244,7 +230,6 @@ func Run(t *testing.T, newStore Factory) {
 			t.Fatalf("expected ErrStaleLease on stale version, got %v", err)
 		}
 
-		// Fresh version completes workflow.
 		_, err = store.CommitTurn(ctx, storage.CommitTurnRequest{
 			ExecutionID:     ex.ID,
 			LeaseToken:      ex.LeaseToken,
@@ -273,18 +258,17 @@ func Run(t *testing.T, newStore Factory) {
 			MaxAttempts:  2,
 		})
 
-		// First claim (attempt 0 -> running).
 		c1, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, 5*time.Second, 1)
 		if len(c1) != 1 {
 			t.Fatalf("expected first claim")
 		}
-		// Expire 1 -> attempt becomes 1 (< 2), re-claimed.
+
 		clock.Advance(6 * time.Second)
 		c2, _ := store.ClaimExecutions(ctx, "w2", storage.DefaultQueue, 5*time.Second, 1)
 		if len(c2) != 1 || c2[0].Execution.Attempt != 1 {
 			t.Fatalf("expected second claim with attempt=1, got len=%d", len(c2))
 		}
-		// Expire 2 -> attempt becomes 2 (>= MaxAttempts), transitions to failed.
+
 		clock.Advance(6 * time.Second)
 		c3, _ := store.ClaimExecutions(ctx, "w3", storage.DefaultQueue, 5*time.Second, 1)
 		if len(c3) != 0 {
@@ -336,11 +320,10 @@ func Run(t *testing.T, newStore Factory) {
 		_, _, _ = store.CreateExecution(ctx, storage.Execution{ID: "exec-sig", WorkflowName: "wf"})
 		c1, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, 10*time.Second, 1)
 
-		// Deliver two signals while running (simulates signal arriving before CommitTurn(StatusWaiting)).
 		if err := store.DeliverSignal(ctx, "exec-sig", storage.Signal{ID: "s1", Name: "paid", Payload: []byte(`1`)}); err != nil {
 			t.Fatalf("DeliverSignal s1: %v", err)
 		}
-		// Duplicate s1 is idempotent.
+
 		if err := store.DeliverSignal(ctx, "exec-sig", storage.Signal{ID: "s1", Name: "paid", Payload: []byte(`1`)}); err != nil {
 			t.Fatalf("DeliverSignal duplicate s1: %v", err)
 		}
@@ -348,7 +331,6 @@ func Run(t *testing.T, newStore Factory) {
 			t.Fatalf("DeliverSignal s2: %v", err)
 		}
 
-		// CommitTurn attempts to park on "paid" -> must detect buffered signal and wake immediately!
 		res, err := store.CommitTurn(ctx, storage.CommitTurnRequest{
 			ExecutionID:     "exec-sig",
 			LeaseToken:      c1[0].Execution.LeaseToken,
@@ -368,7 +350,6 @@ func Run(t *testing.T, newStore Factory) {
 			t.Fatalf("expected StatusPending after lost-wakeup prevention, got %s", ex.Status)
 		}
 
-		// Re-claim and verify FIFO order + consumption.
 		c2, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, 10*time.Second, 1)
 		sigs, err := store.ListUnconsumedSignals(ctx, "exec-sig", "paid")
 		if err != nil || len(sigs) != 2 || sigs[0].ID != "s1" || sigs[1].ID != "s2" {
@@ -406,7 +387,6 @@ func Run(t *testing.T, newStore Factory) {
 		_, _, _ = store.CreateExecution(ctx, storage.Execution{ID: "exec-cancel", WorkflowName: "wf"})
 		c1, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, 10*time.Second, 1)
 
-		// Cancel while running -> RenewLease signals ErrExecutionCanceled.
 		if err := store.CancelExecution(ctx, "exec-cancel"); err != nil {
 			t.Fatalf("CancelExecution: %v", err)
 		}
@@ -424,7 +404,6 @@ func Run(t *testing.T, newStore Factory) {
 			t.Fatalf("CommitTurn canceled: %v", err)
 		}
 
-		// Retry transitions canceled back to pending.
 		if err := store.RetryExecution(ctx, "exec-cancel"); err != nil {
 			t.Fatalf("RetryExecution: %v", err)
 		}

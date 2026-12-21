@@ -1,3 +1,7 @@
+## Coding conventions
+
+- **Self-documenting code only**: Express intent through clear names, types, and structure. Write zero comments (`//` or `/* */`) in source code; only Go tool directives (`//go:embed`, `//go:build`, `//go:generate`) are allowed when functionally required.
+
 ## Agent skills
 
 ### Issue tracker

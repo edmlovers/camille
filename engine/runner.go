@@ -13,12 +13,8 @@ import (
 	"github.com/edmlovers/camille/storage"
 )
 
-// WorkflowFunc is the untyped low-level workflow handler registered with Engine.
-// The sdk package wraps typed func(*sdk.Context, In) (Out, error) functions into WorkflowFunc.
 type WorkflowFunc func(wctx *WorkflowContext, input []byte) ([]byte, error)
 
-// Internal panic sentinels used to unwind the workflow stack cleanly on suspend,
-// determinism violation, cancellation, or stale lease.
 type (
 	suspendWait struct {
 		events        []storage.JournalEvent
@@ -35,7 +31,6 @@ type (
 	abortDeterminism  struct{ err *DeterminismError }
 )
 
-// WorkflowContext provides durable primitives and deterministic metadata to a running workflow.
 type WorkflowContext struct {
 	ctx        context.Context
 	exec       storage.Execution
@@ -54,32 +49,26 @@ type WorkflowContext struct {
 	staleLease   *atomic.Bool
 }
 
-// Context returns the underlying Go context (canceled on worker shutdown or execution cancellation).
 func (w *WorkflowContext) Context() context.Context {
 	return w.ctx
 }
 
-// ExecutionID returns the unique ID of the current workflow execution.
 func (w *WorkflowContext) ExecutionID() string {
 	return w.exec.ID
 }
 
-// WorkflowName returns the registered name of the current workflow.
 func (w *WorkflowContext) WorkflowName() string {
 	return w.exec.WorkflowName
 }
 
-// Codec returns the configured payload Codec.
 func (w *WorkflowContext) Codec() Codec {
 	return w.codec
 }
 
-// Logger returns a logger enriched with execution metadata.
 func (w *WorkflowContext) Logger() *slog.Logger {
 	return w.logger
 }
 
-// Now returns the current time from the engine's injected Clock.
 func (w *WorkflowContext) Now() time.Time {
 	return w.clock.Now()
 }
@@ -117,7 +106,7 @@ func (w *WorkflowContext) checkpoint(events []storage.JournalEvent, consumeSigID
 		if errors.Is(err, storage.ErrExecutionCanceled) {
 			panic(suspendCancel{})
 		}
-		// Any other storage error aborts the turn; lease will recover.
+
 		panic(fmt.Errorf("camille: checkpoint commit failed: %w", err))
 	}
 	w.version = res.NewVersion
@@ -125,7 +114,6 @@ func (w *WorkflowContext) checkpoint(events []storage.JournalEvent, consumeSigID
 	w.cursor = len(w.journal)
 }
 
-// RunStep executes or replays a durable step with per-step retry policy and timeout.
 func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]byte, error), opts StepOptions) ([]byte, error) {
 	if stepKey == "" {
 		panic(abortDeterminism{err: &DeterminismError{
@@ -136,7 +124,6 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 		}})
 	}
 
-	// Consume any previously recorded retry-scheduled events for this step.
 	priorAttempts := 0
 	for w.cursor < len(w.journal) && w.journal[w.cursor].Type == storage.EventStepRetryScheduled {
 		ev := w.journal[w.cursor]
@@ -154,7 +141,6 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 		w.cursor++
 	}
 
-	// Replay completed or terminally failed step if present in journal.
 	if w.cursor < len(w.journal) {
 		ev := w.journal[w.cursor]
 		switch ev.Type {
@@ -204,7 +190,6 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 
 	w.checkAborted()
 
-	// Execute new step attempt.
 	attempt := priorAttempts + 1
 	stepCtx := w.ctx
 	var cancelStep context.CancelFunc
@@ -218,7 +203,6 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 	payload, err := fn(stepCtx)
 	w.hooks.OnStepEnd(stepCtx, w.exec.ID, stepKey, attempt, w.clock.Now().Sub(start), err)
 
-	// If execution was canceled or lease lost during step execution, unwind immediately.
 	w.checkAborted()
 
 	if err == nil {
@@ -240,7 +224,6 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 		maxAttempts = 1
 	}
 
-	// Retryable failure -> record attempt and park with durable backoff.
 	if !IsNonRetryable(err) && attempt < maxAttempts {
 		wakeupAt := w.clock.Now().Add(opts.Retry.Backoff(attempt))
 		ev := storage.JournalEvent{
@@ -256,7 +239,6 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 		panic(suspendRetry{event: ev, wakeupAt: wakeupAt})
 	}
 
-	// Terminal step failure -> persist and return as normal Go error.
 	ev := storage.JournalEvent{
 		ExecutionID: w.exec.ID,
 		Seq:         w.nextSeq(),
@@ -270,7 +252,6 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 	return nil, err
 }
 
-// Sleep durably pauses the workflow for d.
 func (w *WorkflowContext) Sleep(d time.Duration) {
 	key := fmt.Sprintf("sleep:%s", d)
 
@@ -289,7 +270,6 @@ func (w *WorkflowContext) Sleep(d time.Duration) {
 		wakeupAt := *ev.WakeupAt
 		w.cursor++
 
-		// Check if sleep already completed in journal.
 		if w.cursor < len(w.journal) {
 			nextEv := w.journal[w.cursor]
 			if nextEv.Type != storage.EventSleepCompleted {
@@ -322,7 +302,6 @@ func (w *WorkflowContext) Sleep(d time.Duration) {
 			return
 		}
 
-		// Re-park until wakeupAt.
 		panic(suspendWait{wakeupAt: &wakeupAt})
 	}
 
@@ -366,8 +345,6 @@ func (w *WorkflowContext) Sleep(d time.Duration) {
 	})
 }
 
-// WaitForEvent parks the workflow until an external signal with signalName arrives,
-// or until timeout elapses (if timeout > 0), in which case ErrTimeout is returned.
 func (w *WorkflowContext) WaitForEvent(signalName string, timeout time.Duration) ([]byte, error) {
 	if signalName == "" {
 		panic(abortDeterminism{err: &DeterminismError{
@@ -468,7 +445,6 @@ func (w *WorkflowContext) WaitForEvent(signalName string, timeout time.Duration)
 			return nil, ErrTimeout
 		}
 
-		// Re-park waiting for signal.
 		panic(suspendWait{
 			wakeupAt:      deadline,
 			waitingSignal: signalName,
@@ -486,7 +462,6 @@ func (w *WorkflowContext) WaitForEvent(signalName string, timeout time.Duration)
 		deadline = &d
 	}
 
-	// Check buffered inbox before parking so already-delivered signals consume immediately.
 	sigs, err := w.proto.ListUnconsumedSignals(w.ctx, w.exec.ID, signalName)
 	if err != nil {
 		panic(fmt.Errorf("camille: list signals failed: %w", err))
@@ -529,10 +504,6 @@ func (w *WorkflowContext) WaitForEvent(signalName string, timeout time.Duration)
 	})
 }
 
-// Version implements Temporal-style workflow evolution versioning.
-// On first execution, it records maxSupported in the journal and returns it.
-// On replay, it returns the recorded version and raises DeterminismError if outside
-// [minSupported, maxSupported].
 func (w *WorkflowContext) Version(changeID string, minSupported, maxSupported int) int {
 	if changeID == "" || minSupported > maxSupported {
 		panic(abortDeterminism{err: &DeterminismError{

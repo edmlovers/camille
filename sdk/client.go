@@ -9,14 +9,11 @@ import (
 	"github.com/edmlovers/camille/storage"
 )
 
-// Client starts, signals, cancels, retries, and inspects workflow executions
-// through an EngineProtocol.
 type Client struct {
 	proto protocol.EngineProtocol
 	codec engine.Codec
 }
 
-// NewClient constructs a Client over proto using codec (default JSONCodec).
 func NewClient(proto protocol.EngineProtocol, codec engine.Codec) *Client {
 	if codec == nil {
 		codec = engine.JSONCodec{}
@@ -24,48 +21,38 @@ func NewClient(proto protocol.EngineProtocol, codec engine.Codec) *Client {
 	return &Client{proto: proto, codec: codec}
 }
 
-// NewClientFromEngine creates a Client wired to an embedded Engine.
 func NewClientFromEngine(eng *engine.Engine) *Client {
 	return NewClient(eng.Protocol(), eng.Codec())
 }
 
-// StartOption configures a workflow execution start request.
 type StartOption func(*protocol.StartExecutionRequest)
 
-// WithExecutionID sets an explicit Execution ID instead of auto-generating one.
 func WithExecutionID(id string) StartOption {
 	return func(r *protocol.StartExecutionRequest) { r.ID = id }
 }
 
-// WithQueue routes the execution to a specific worker queue.
 func WithQueue(queue string) StartOption {
 	return func(r *protocol.StartExecutionRequest) { r.Queue = queue }
 }
 
-// WithIdempotencyKey deduplicates workflow starts on (Queue, IdempotencyKey).
 func WithIdempotencyKey(key string) StartOption {
 	return func(r *protocol.StartExecutionRequest) { r.IdempotencyKey = key }
 }
 
-// WithMaxAttempts sets the execution-level crash/poison-pill attempt limit.
 func WithMaxAttempts(n int) StartOption {
 	return func(r *protocol.StartExecutionRequest) { r.MaxAttempts = n }
 }
 
-// ExecutionHandle provides typed access to a started workflow execution.
 type ExecutionHandle[Out any] struct {
 	ID      string
 	Created bool
 	client  *Client
 }
 
-// Get fetches the current storage.Execution snapshot.
 func (h ExecutionHandle[Out]) Get(ctx context.Context) (storage.Execution, error) {
 	return h.client.proto.GetExecution(ctx, h.ID)
 }
 
-// Result returns the typed output if completed, an error if failed/canceled,
-// or ErrNotCompleted if still in progress.
 func (h ExecutionHandle[Out]) Result(ctx context.Context) (Out, error) {
 	var zero Out
 	exec, err := h.client.proto.GetExecution(ctx, h.ID)
@@ -90,7 +77,6 @@ func (h ExecutionHandle[Out]) Result(ctx context.Context) (Out, error) {
 	}
 }
 
-// Start starts a typed workflow execution via client.
 func Start[In any, Out any](ctx context.Context, client *Client, wf WorkflowDef[In, Out], input In, opts ...StartOption) (ExecutionHandle[Out], error) {
 	rawIn, err := client.codec.Marshal(input)
 	if err != nil {
@@ -114,7 +100,6 @@ func Start[In any, Out any](ctx context.Context, client *Client, wf WorkflowDef[
 	}, nil
 }
 
-// Signal delivers an idempotent typed external signal to execID.
 func Signal[T any](ctx context.Context, client *Client, execID string, signalID string, name string, payload T) error {
 	raw, err := client.codec.Marshal(payload)
 	if err != nil {
@@ -127,22 +112,18 @@ func Signal[T any](ctx context.Context, client *Client, execID string, signalID 
 	})
 }
 
-// Cancel requests cancellation of execID.
 func (c *Client) Cancel(ctx context.Context, execID string) error {
 	return c.proto.CancelExecution(ctx, execID)
 }
 
-// Retry resets a failed or canceled execution back to pending.
 func (c *Client) Retry(ctx context.Context, execID string) error {
 	return c.proto.RetryExecution(ctx, execID)
 }
 
-// GetExecution returns the raw execution record.
 func (c *Client) GetExecution(ctx context.Context, execID string) (storage.Execution, error) {
 	return c.proto.GetExecution(ctx, execID)
 }
 
-// LoadJournal returns the journal events for execID.
 func (c *Client) LoadJournal(ctx context.Context, execID string) ([]storage.JournalEvent, error) {
 	return c.proto.LoadJournal(ctx, execID)
 }

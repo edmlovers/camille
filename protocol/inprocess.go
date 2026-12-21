@@ -9,15 +9,11 @@ import (
 	"github.com/edmlovers/camille/storage"
 )
 
-// InProcessTransport implements EngineProtocol directly over a local storage.Store.
-// An optional onWake callback notifies embedded workers immediately when work becomes
-// runnable (e.g., new execution, delivered signal, or retry).
 type InProcessTransport struct {
 	store  storage.Store
 	onWake func(queue string)
 }
 
-// NewInProcessTransport constructs an InProcessTransport backed by store.
 func NewInProcessTransport(store storage.Store, onWake func(queue string)) *InProcessTransport {
 	return &InProcessTransport{
 		store:  store,

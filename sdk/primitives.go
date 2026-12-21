@@ -8,25 +8,20 @@ import (
 	"github.com/edmlovers/camille/engine"
 )
 
-// StepOption configures a Step invocation.
 type StepOption func(*engine.StepOptions)
 
-// WithRetry attaches a per-step RetryPolicy.
 func WithRetry(policy RetryPolicy) StepOption {
 	return func(o *engine.StepOptions) {
 		o.Retry = policy
 	}
 }
 
-// WithStepTimeout sets a per-attempt timeout on the Step's context.Context.
 func WithStepTimeout(d time.Duration) StepOption {
 	return func(o *engine.StepOptions) {
 		o.Timeout = d
 	}
 }
 
-// Step executes fn durably and memoizes its serialized result under stepKey.
-// On replay, the cached result (or terminal error) is returned without re-running fn.
 func Step[T any](ctx *Context, stepKey string, fn func(context.Context) (T, error), opts ...StepOption) (T, error) {
 	var zero T
 	cfg := engine.StepOptions{
@@ -60,28 +55,22 @@ func Step[T any](ctx *Context, stepKey string, fn func(context.Context) (T, erro
 	return out, nil
 }
 
-// Sleep durably pauses the workflow for duration d.
 func Sleep(ctx *Context, d time.Duration) {
 	ctx.wctx.Sleep(d)
 }
 
-// WaitOption configures a WaitForEvent invocation.
 type WaitOption func(*waitConfig)
 
 type waitConfig struct {
 	timeout time.Duration
 }
 
-// WithWaitTimeout sets a durable timeout for WaitForEvent.
-// If the timeout elapses before a signal arrives, WaitForEvent returns ErrTimeout.
 func WithWaitTimeout(d time.Duration) WaitOption {
 	return func(c *waitConfig) {
 		c.timeout = d
 	}
 }
 
-// WaitForEvent parks the workflow until a signal with signalName arrives in the
-// execution's FIFO inbox (or immediately consumes one if already buffered).
 func WaitForEvent[T any](ctx *Context, signalName string, opts ...WaitOption) (T, error) {
 	var zero T
 	var cfg waitConfig
@@ -103,7 +92,6 @@ func WaitForEvent[T any](ctx *Context, signalName string, opts ...WaitOption) (T
 	return out, nil
 }
 
-// Version records and validates a Temporal-style workflow evolution marker.
 func Version(ctx *Context, changeID string, minSupported, maxSupported int) int {
 	return ctx.wctx.Version(changeID, minSupported, maxSupported)
 }
