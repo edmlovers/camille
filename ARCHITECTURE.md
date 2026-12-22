@@ -160,7 +160,10 @@ Contract rules every backend must follow:
 ## 6. Verification Strategy
 
 1. **`storage/storagetest` Conformance Suite**: Every storage backend (`memory`, `postgres`, and future drivers) must pass identical concurrency, lease-stealing, fencing-token, idempotency, commit-retry, renew-versus-commit, and signal-race tests under `go test -race`.
-2. **`FaultyStore` Chaos Wrapper**: Wraps any `Store` to inject transient errors, dropped responses *after* commit, latency spikes, and clock skew.
+2. **`FaultyStore` Chaos Wrapper**: Wraps any `Store` to inject transient errors, dropped responses *after* commit, latency spikes, held calls, and full outages. Clock skew is simulated by giving workers different `Clock`s, and a partition of one worker by giving each worker its own `FaultyStore` over a shared store.
+   - Each fault returns a handle: `Wait`/`WaitFor` block until calls have been rejected, dropped, or paused, and `Release` ends the fault and lets held calls continue. Calls already past a check are not recalled.
+   - Per call, the order is: outage, holds and delays, outage again, scripted failure, chaos failure, inner call, dropped response. An outage uses up neither scripted faults nor chaos draws.
+   - Seeded chaos is reproducible per `(method, ExecutionID)`: the nth such call admitted outside an outage gets the same fault for the same seed, however calls to different executions interleave. Calls without an `ExecutionID` (`ClaimExecutions`, `RecoverExpired`, `ListExecutions`) share one sequence per method. Which concurrent caller makes the nth call, how many calls are made, and the overall order are not reproducible, and tests must use fixed execution IDs or idempotency keys.
 3. **`durabletest` Virtual Clock**: Allows testing hours-long sleeps and timeouts in milliseconds.
 
 ---
