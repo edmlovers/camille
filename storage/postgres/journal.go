@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"context"
+	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -35,6 +37,31 @@ func insertJournalEvent(ctx context.Context, tx pgx.Tx, ev storage.JournalEvent)
 	return err
 }
 
+func appendJournalEvents(ctx context.Context, tx pgx.Tx, execID string, events []storage.JournalEvent, now time.Time) error {
+	if len(events) == 0 {
+		return nil
+	}
+	lastSeq, err := lastJournalSeq(ctx, tx, execID)
+	if err != nil {
+		return err
+	}
+	for i, ev := range events {
+		if expected := lastSeq + int64(i) + 1; ev.Seq != expected {
+			return fmt.Errorf("%w: expected journal seq %d, got %d", storage.ErrInvalidTransition, expected, ev.Seq)
+		}
+	}
+	for _, ev := range events {
+		ev.ExecutionID = execID
+		if ev.CreatedAt.IsZero() {
+			ev.CreatedAt = now
+		}
+		if err := insertJournalEvent(ctx, tx, ev); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) LoadJournal(ctx context.Context, execID string) ([]storage.JournalEvent, error) {
 	events, err := s.loadJournal(ctx, execID)
 	return events, describe("load journal", err)
@@ -49,12 +76,8 @@ func (s *Store) loadJournal(ctx context.Context, execID string) ([]storage.Journ
 	if err != nil || len(events) > 0 {
 		return events, err
 	}
-	var exists bool
-	if err := s.pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM camille_executions WHERE id = $1)", execID).Scan(&exists); err != nil {
+	if err := requireExecution(ctx, s.pool, execID); err != nil {
 		return nil, err
-	}
-	if !exists {
-		return nil, storage.ErrNotFound
 	}
 	return events, nil
 }

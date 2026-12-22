@@ -1,7 +1,6 @@
 package postgres_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -118,9 +117,16 @@ func TestCanceledContextIsReported(t *testing.T) {
 	_, getErr := store.GetExecution(ctx, "exec")
 	_, listErr := store.ListExecutions(ctx, storage.ListExecutionsFilter{})
 	_, loadErr := store.LoadJournal(ctx, "exec")
+	_, claimErr := store.ClaimExecutions(ctx, "w1", "", []string{"wf"}, time.Second, 1)
+	_, recoverErr := store.RecoverExpired(ctx, "", 1)
+	_, commitErr := store.CommitTurn(ctx, storage.CommitTurnRequest{ExecutionID: "exec", CommitID: "commit", NewStatus: storage.StatusPending})
+	_, signalsErr := store.ListUnconsumedSignals(ctx, "exec", "")
 	for operation, err := range map[string]error{
 		"CreateExecution": createErr, "GetExecution": getErr, "ListExecutions": listErr, "LoadJournal": loadErr,
 		"CancelExecution": store.CancelExecution(ctx, "exec"), "RetryExecution": store.RetryExecution(ctx, "exec"),
+		"ClaimExecutions": claimErr, "RecoverExpired": recoverErr, "CommitTurn": commitErr, "ListUnconsumedSignals": signalsErr,
+		"RenewLease":    store.RenewLease(ctx, "exec", 1, time.Second),
+		"DeliverSignal": store.DeliverSignal(ctx, "exec", storage.Signal{ID: "s1", Name: "go"}),
 	} {
 		if !errors.Is(err, context.Canceled) || errors.Is(err, storage.ErrPermanent) {
 			t.Errorf("%s: expected context.Canceled, got %v", operation, err)
@@ -128,29 +134,25 @@ func TestCanceledContextIsReported(t *testing.T) {
 	}
 }
 
-func TestLeaseOperationsReportMissingImplementation(t *testing.T) {
+func TestPayloadBeyondProtocolLimitIsPermanent(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	store := postgres.New(nil)
-	_, claimErr := store.ClaimExecutions(ctx, "w", "", []string{"wf"}, time.Second, 1)
-	_, recoverErr := store.RecoverExpired(ctx, "", 1)
-	_, commitErr := store.CommitTurn(ctx, storage.CommitTurnRequest{})
-	_, signalsErr := store.ListUnconsumedSignals(ctx, "exec", "")
-	for _, err := range []error{
-		claimErr, recoverErr, commitErr, signalsErr,
-		store.RenewLease(ctx, "exec", 1, time.Second),
-		store.DeliverSignal(ctx, "exec", storage.Signal{ID: "s", Name: "go", Payload: bytes.Repeat([]byte{1}, 2)}),
-	} {
-		if err == nil || errors.Is(err, storage.ErrPermanent) {
-			t.Errorf("expected a not-implemented error, got %v", err)
-		}
-	}
-}
+	oversized := make([]byte, 1<<30)
+	commit := storage.CommitTurnRequest{ExecutionID: "exec", CommitID: "commit", NewStatus: storage.StatusCompleted}
+	withOutput, withEvent := commit, commit
+	withOutput.Output = oversized
+	withEvent.Events = []storage.JournalEvent{{Seq: 1, Type: storage.EventStepCompleted, Payload: oversized}}
 
-func TestPayloadBeyondProtocolLimitIsPermanent(t *testing.T) {
-	t.Parallel()
-	_, _, err := postgres.New(nil).CreateExecution(context.Background(), storage.Execution{ID: "exec", Input: make([]byte, 1<<30)})
-	if !errors.Is(err, storage.ErrPermanent) {
-		t.Fatalf("expected ErrPermanent, got %v", err)
+	_, _, createErr := store.CreateExecution(ctx, storage.Execution{ID: "exec", Input: oversized})
+	_, outputErr := store.CommitTurn(ctx, withOutput)
+	_, eventErr := store.CommitTurn(ctx, withEvent)
+	for operation, err := range map[string]error{
+		"create": createErr, "commit output": outputErr, "commit event": eventErr,
+		"signal": store.DeliverSignal(ctx, "exec", storage.Signal{ID: "s1", Name: "go", Payload: oversized}),
+	} {
+		if !errors.Is(err, storage.ErrPermanent) {
+			t.Errorf("%s: expected ErrPermanent, got %v", operation, err)
+		}
 	}
 }

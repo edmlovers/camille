@@ -120,6 +120,17 @@ func runCommitCases(t *testing.T, newStore Factory, baseTime time.Time) {
 		countedProgress.Events = []storage.JournalEvent{stepCompleted(1)}
 		unknownSignal := checkpointRequest(held, "unknown-signal", stepCompleted(1))
 		unknownSignal.ConsumeSignal = &storage.SignalConsumption{ID: "missing", Seq: 1}
+		unknownStatus := releaseRequest(held, "unknown-status")
+		unknownStatus.NewStatus = "paused"
+		waitingForNothing := releaseRequest(held, "waiting-for-nothing")
+		waitingForNothing.NewStatus = storage.StatusWaiting
+		signalWithoutWaiting := releaseRequest(held, "signal-without-waiting")
+		signalWithoutWaiting.WaitingSignal = "go"
+		consumedWithoutSeq := checkpointRequest(held, "consumed-without-seq", stepCompleted(1))
+		consumedWithoutSeq.ConsumeSignal = &storage.SignalConsumption{ID: "buffered"}
+		if err := store.DeliverSignal(ctx, "exec", storage.Signal{ID: "buffered", Name: "go"}); err != nil {
+			t.Fatalf("DeliverSignal: %v", err)
+		}
 
 		for _, req := range []storage.CommitTurnRequest{
 			checkpointRequest(held, "", stepCompleted(1)),
@@ -129,6 +140,10 @@ func runCommitCases(t *testing.T, newStore Factory, baseTime time.Time) {
 			countedCheckpoint,
 			countedProgress,
 			unknownSignal,
+			unknownStatus,
+			waitingForNothing,
+			signalWithoutWaiting,
+			consumedWithoutSeq,
 		} {
 			expectCommitError(t, store, req, storage.ErrPermanent)
 		}
