@@ -21,6 +21,8 @@ Camille is designed for executions that finish **within one day**, including tim
 
 Defaults are configurable starting points, not measured values. The payload limit keeps workflows portable to DynamoDB, whose items are capped at 400 KB. Store larger data elsewhere and pass a reference.
 
+Finished executions are deleted after 7 days, or 30 days when `failed`; both are configurable and can be turned off. Deleting an execution also frees its idempotency key, so reusing that key afterwards creates a new execution.
+
 ---
 
 ## 2. Dual-Mode Architecture: One Core, Two Transports
@@ -185,9 +187,23 @@ Core methods:
 
 ## 9. Roadmap
 
-- **v0.1.0** (delivered in 3 milestones):
+- **v0.1.0**, the first public release, production-ready (delivered in 3 milestones):
   - **M1**: Core `engine`, `protocol`, typed `sdk`, `storage/memory`, `storage/storagetest`, `durabletest` (Virtual Clock + JSON replay).
   - **M2**: Store contract for HA backends, channel-based worker components, `storage/postgres` (`pgx/v5` + embedded migrations + `docker-compose.yml`) + `FaultyStore` chaos wrapper.
-  - **M3**: `cmd/camille` CLI (`inspect`, `cancel`, `retry`, `--export`).
+  - **M3**: Production readiness: real PostgreSQL failover tests, retention of finished executions, operational metrics, `cmd/camille` CLI (`list`, `inspect`, `cancel`, `retry`, `--export`), load and soak tests, operations guide.
 - **v0.2.0**: Standalone Server (ConnectRPC/gRPC) + Remote Go Client + DynamoDB backend + SQLite backend.
 - **v0.3.0**: `Parallel` steps, S3 backend, Sharded Dispatcher, polyglot SDKs (TS/Python).
+
+### v0.1.0 Release Gates
+
+The tag is created only when each gate has recorded evidence:
+
+1. **No data loss**: repeatedly killing the PostgreSQL primary under load loses no committed journal event and wrongly fails no execution.
+2. **Crash recovery**: with workers killed at random under load, every workflow completes.
+3. **Safe deploys**: replacing workers one by one across code versions fails no execution.
+4. **Stability**: a 24-hour soak shows no steady growth in memory, goroutines, or connections.
+5. **Real use**: at least one real workflow runs without data loss or manual repair for one to two weeks.
+
+### v0.x Compatibility
+
+Production-ready refers to durability. The Go API may change between v0.x releases, with changes listed in the changelog. Every schema change ships with a migration. API stability is promised from v1.0.
