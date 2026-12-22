@@ -1,0 +1,14 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: camille
+      POSTGRES_PASSWORD: camille
+      POSTGRES_DB: camille
+    ports:
+      - "127.0.0.1:${CAMILLE_POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U camille -d camille"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
