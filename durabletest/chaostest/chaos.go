@@ -1,0 +1,34 @@
+package chaostest
+
+import (
+	"testing"
+)
+
+func Run(t *testing.T, backend Backend) {
+	backend.run(t, "OutageLongerThanLeaseKeepsFinishedStep", outageLongerThanLeaseKeepsFinishedStep)
+	backend.run(t, "NextStepWaitsForAcknowledgedCheckpoint", nextStepWaitsForAcknowledgedCheckpoint)
+	backend.run(t, "TransientErrorsNeverFailExecution", transientErrorsNeverFailExecution)
+	backend.run(t, "DroppedCommitResponsesRepeatNothing", droppedCommitResponsesRepeatNothing)
+	backend.run(t, "PermanentErrorFailsExecutionAndFreesSlot", permanentErrorFailsExecutionAndFreesSlot)
+	backend.run(t, "UnrecordableFailureFreesSlot", unrecordableFailureFreesSlot)
+	backend.run(t, "UnstorableErrorTextIsSanitized", unstorableErrorTextIsSanitized)
+	backend.run(t, "StuckCommitsDelayNoOtherExecution", stuckCommitsDelayNoOtherExecution)
+	backend.run(t, "CancellationSurvivesFaults", cancellationSurvivesFaults)
+	backend.run(t, "FinishedStepIsKeptWhenCanceled", finishedStepIsKeptWhenCanceled)
+	backend.run(t, "StepTimeoutIsAnOutcome", stepTimeoutIsAnOutcome)
+
+	backend.run(t, "LiveWorkerKeepsLeaseAfterOutage", liveWorkerKeepsLeaseAfterOutage)
+	backend.run(t, "CrashedWorkerIsRecoveredDespiteErrors", crashedWorkerIsRecoveredDespiteErrors)
+	backend.run(t, "PartitionedWorkerRecordsNothing", partitionedWorkerRecordsNothing)
+	backend.run(t, "SkewedClocksFenceSupersededWorker", skewedClocksFenceSupersededWorker)
+	backend.run(t, "MixedVersionsCompleteOnNewWorker", mixedVersionsCompleteOnNewWorker)
+	backend.run(t, "GenuineMismatchFailsWithDiff", genuineMismatchFailsWithDiff)
+
+	backend.run(t, "ShutdownWritesPendingCheckpoint", shutdownWritesPendingCheckpoint)
+	backend.run(t, "ShutdownPastGraceReleasesCanceledStep", shutdownPastGraceReleasesCanceledStep)
+	backend.run(t, "ShutdownAbandonsStepIgnoringCancellation", shutdownAbandonsStepIgnoringCancellation)
+
+	for _, seed := range []uint64{1, 2, 3, 5, 8, 13} {
+		seededChaos(t, backend, seed)
+	}
+}

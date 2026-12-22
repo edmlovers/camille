@@ -52,7 +52,7 @@ User workflow code never talks directly to storage. It communicates through a si
 
 ### Design Invariants for Seamless Graduation
 - **Consistent Serialization**: Inputs and outputs of workflows and steps always pass through the configured `Codec` (default JSON, pluggable Protobuf/MsgPack) even in Embedded mode.
-- **Injected Clock**: `engine-core` and `storage.Store` never call `time.Now()` directly; they use a `Clock` interface to enable deterministic virtual-clock tests and clock-skew simulation.
+- **Injected Clock**: every timestamp that is stored or compared with a stored one comes from a `Clock` interface, to enable deterministic virtual-clock tests and clock-skew simulation. Waits inside one process (storage backoff, call timeouts, lease renewal, the Recoverer's wait, the shutdown grace period, step timeouts) use Go's monotonic timers instead, so a skewed or virtual `Clock` never stalls them. Tests of those waits run under `testing/synctest`.
 - **Single-Execution Atomicity**: `storage.Store` requires only conditional writes on one `ExecutionID`, and discovery may be stale, so DynamoDB and S3 can be backends without distributed 2PC (ADR-0004).
 - **Queue Routing Key**: Every execution carries a `Queue` (default `"default"`) so multi-pool workers can be introduced later without schema changes.
 
@@ -82,15 +82,19 @@ Engine:    creates the channels, starts and stops components, holds no logic
 | **Heartbeater** | Renews leases; reports lease loss and cancellation | `RenewLease` |
 | **Recoverer** | Returns expired leases to `pending`, counts `Attempt`, fails poison pills | `RecoverExpired` |
 
-Client calls (start, signal, cancel, retry) go straight to the store so the caller gets the result, then wake the Poller. A checkpoint request is never dropped and its reply channel has a buffer of one; Poller wake-ups may be merged or dropped because the Poller also polls.
+Client calls (start, signal, cancel, retry) go straight to the store so the caller gets the result; start, signal, and retry then wake the Poller. A checkpoint request is never dropped and its reply channel has a buffer of one; Poller wake-ups may be merged or dropped because the Poller also polls.
+
+The Poller reserves Runner slots before claiming, up to `MaxConcurrency`. Each execution has at most one write and one renewal in flight, on its own goroutine, so the write limit equals `MaxConcurrency` and any number of stuck executions leaves the others' capacity free. Every storage call has a timeout, after which the same request (same `CommitID`) is sent again.
+
+A lost lease or a cancellation cancels the active step's context, but never a pending commit: only the store's answer settles it. The Recoverer counts any definite answer from the store as a successful call. While waiting, it probes with a read of its own, so an idle or fully occupied worker still notices an outage.
 
 ### Turn-Based Journal Replay
 1. A worker claims a ready execution (`ClaimExecutions`) and receives an incremented `LeaseToken` (fencing token).
 2. The worker loads the append-only `JournalEvent` list and replays the workflow function:
    - Completed `Step` / `Sleep` / `WaitForEvent` entries return cached results from the journal.
-   - If the code diverges from the journal, the runner logs a `DeterminismError` with a human-readable diff (`expected` vs `actual` at `seq`) and releases the execution with backoff. It fails only after `MaxAttempts` without progress (ADR-0008).
+   - If the code diverges from the journal, the runner logs a `DeterminismError` with a human-readable diff (`expected` vs `actual` at `seq`) and releases the execution with backoff (`MismatchBackoff`, by default 30 s doubling up to 10 min, 7.5 min in total for 5 attempts). It fails only after `MaxAttempts` without progress (ADR-0008). Returning before a recorded event is reached is also a mismatch.
 3. When the workflow reaches a new `Step`, the step executes in-turn while the Heartbeater renews the lease via `RenewLease` (at `leaseTTL / 3`).
-4. At each checkpoint (step completed/failed, sleep scheduled, waiting for signal, or workflow completed/failed), the Checkpointer commits atomically via `CommitTurn` with `(ExecutionID, LeaseToken, ExpectedVersion, CommitID)`. The Runner continues only after the store acknowledges it (ADR-0005).
+4. At each checkpoint (step completed/failed, sleep scheduled, waiting for signal, or workflow completed/failed), the Checkpointer commits atomically via `CommitTurn` with `(ExecutionID, LeaseToken, ExpectedVersion, CommitID)`. The Runner continues only after the store acknowledges it (ADR-0005). Error text is turned into valid UTF-8 without NUL bytes before it is recorded, and the workflow sees that same text live and on replay.
 5. The turn ends when the execution parks, reaches a terminal state, or loses its lease. While parked on `Sleep` or `WaitForEvent` it holds no worker, and any instance may pick it up again.
 
 ### Execution State Machine
@@ -130,7 +134,7 @@ Contract rules every backend must follow:
 - **Commit resend**: only the last applied `CommitID` is recognized, before any lease or version check. Resending a commit that kept the lease returns `ErrStaleLease` unless the execution is still `running` under the same `LeaseToken`. Resending one that released the lease succeeds.
 - **Attempt**: a commit with journal events resets it to 0. `RecoverExpired` and a release with `CountAttempt` increment it and fail the execution at `MaxAttempts`. A requested cancellation takes precedence.
 - **Version**: `RenewLease`, and `CancelExecution` on a running execution, never change it. An expired lease that nobody has recovered can still be renewed and committed.
-- **Errors**: `ErrPermanent` (which `ErrInvalidTransition` wraps) means the same request can never be accepted; backends wrap it for their own limits. `ErrStaleLease`, `ErrExecutionCanceled`, `ErrExecutionFinished`, and `ErrNotFound` are definite answers. Any other error may pass and is worth retrying.
+- **Errors**: `ErrPermanent` (which `ErrInvalidTransition` wraps) means the same request can never be accepted; backends wrap it for their own limits. `ErrStaleLease`, `ErrExecutionCanceled`, `ErrExecutionFinished`, and `ErrNotFound` are definite answers. Any other error may pass and is worth retrying (`storage.IsTransient`). A worker that gets `ErrNotFound` for an execution it holds treats it as deleted: it stops and records nothing, as with a lost lease.
 
 ---
 
@@ -142,18 +146,18 @@ Contract rules every backend must follow:
 | **Zombie worker / Network partition** | `CommitTurn` and `RenewLease` require matching `LeaseToken` + `Version`. Stale workers receive `ErrStaleLease` and discard results. |
 | **Storage unavailable, even longer than `leaseTTL`** | The running step finishes, its result stays in memory, and the Checkpointer retries with backoff. No new work is claimed. Nothing is marked `failed`. |
 | **Storage recovers and every lease looks expired** | After startup or a gap longer than `leaseTTL / 3` without a successful storage call, a Recoverer waits one `leaseTTL`, so live workers renew first. |
-| **Write can never succeed** (e.g. oversized payload) | The store returns a permanent error, and the execution transitions to `failed` with it instead of retrying forever. |
+| **Write can never succeed** (e.g. oversized payload) | The store returns a permanent error, and the execution transitions to `failed` with it instead of retrying forever. If the store also rejects the error text, a fixed text is recorded; if it rejects that too, the worker lets go and lease expiry decides. |
 | **Commit applied but response lost** | The retry carries the same `CommitID`, and the store reports success. |
 | **Storage node lost** | The backend fails over without losing acknowledged commits; PostgreSQL requires synchronous replication. |
 | **Crash with step outcome unknown** | The step re-runs, unless it is at-most-once, in which case it returns an "outcome unknown" error (ADR-0007). |
-| **Start or signal during an outage** | Short retry, then an error to the caller, who can resend safely with the same idempotency key or signal ID. |
+| **Start or signal during an outage** | Up to 6 tries within 10 s, or until the caller's context ends, then an error to the caller, who can resend safely with the same idempotency key, execution ID, or signal ID. A generated ID is fixed before the first try. |
 | **Signal to a finished execution** | `ErrExecutionFinished`, unless that signal ID was already accepted. |
 | **Lost signal wakeup** | `DeliverSignal` locks the execution row (`FOR UPDATE` in Postgres) before inserting the signal and waking `waiting` executions, serializing with `CommitTurn`. |
 | **Duplicate workflow trigger** | The execution ID is derived from `(queue, idempotency_key)`, so a second create finds and returns the existing execution. |
 | **Old and new code running side by side** | Workers claim only registered workflows, and a journal mismatch releases the execution for another worker (ADR-0008). |
 | **Operator retries a failed execution** | The failed step at the end of the journal re-runs with a fresh retry budget. Completed steps, and failures the workflow already handled, are replayed. |
 | **Poison pill / Crash loop** | `Attempt` increments on each lease expiry or journal mismatch and returns to 0 when a journal event is committed. Reaching `MaxAttempts` without progress transitions to `failed` with full error details. |
-| **Graceful shutdown** | On `SIGTERM`, stop Poller and Recoverer, let Runners reach their next checkpoint, let the Checkpointer finish, then stop the Heartbeater. After the grace period, cancel running steps, discard errors caused by that cancellation, and release the executions to `pending` without counting an `Attempt`. A step that ignores cancellation is recovered through lease expiry. |
+| **Graceful shutdown** | On `SIGTERM`, stop Poller and Recoverer, let Runners finish their current step and release their executions, let the Checkpointer finish, then stop the Heartbeater. After `ShutdownGracePeriod` (20 s), cancel running steps, discard errors caused by that cancellation, and release the executions to `pending` without counting an `Attempt`. After a further `ShutdownCancelTimeout` (5 s) the worker stops regardless: a step that ignores cancellation, or a commit that storage still has not accepted, is left to lease expiry. |
 
 ---
 
@@ -164,7 +168,8 @@ Contract rules every backend must follow:
    - Each fault returns a handle: `Wait`/`WaitFor` block until calls have been rejected, dropped, or paused, and `Release` ends the fault and lets held calls continue. Calls already past a check are not recalled.
    - Per call, the order is: outage, holds and delays, outage again, scripted failure, chaos failure, inner call, dropped response. An outage uses up neither scripted faults nor chaos draws.
    - Seeded chaos is reproducible per `(method, ExecutionID)`: the nth such call admitted outside an outage gets the same fault for the same seed, however calls to different executions interleave. Calls without an `ExecutionID` (`ClaimExecutions`, `RecoverExpired`, `ListExecutions`) share one sequence per method. Which concurrent caller makes the nth call, how many calls are made, and the overall order are not reproducible, and tests must use fixed execution IDs or idempotency keys.
-3. **`durabletest` Virtual Clock**: Allows testing hours-long sleeps and timeouts in milliseconds.
+3. **`durabletest/chaostest` Scenarios**: End-to-end worker scenarios (outages, dropped responses, partitions, clock skew, mixed versions, shutdown, seeded chaos) that run against any backend. They read real time, which `testing/synctest` makes instant for `memory`.
+4. **`durabletest` Virtual Clock**: Allows testing hours-long sleeps and timeouts in milliseconds.
 
 ---
 
@@ -175,7 +180,7 @@ Contract rules every backend must follow:
 ├── engine/            # Core turn runner, replay engine, determinism diff, retry/backoff
 ├── protocol/          # EngineProtocol interface (in-process now, RPC in v0.2)
 ├── sdk/               # User-facing Go generics API (Step, Sleep, WaitForEvent, Version)
-├── durabletest/       # Virtual clock & in-memory test harness
+├── durabletest/       # Virtual clock & in-memory test harness; chaostest/ holds reusable worker chaos scenarios
 ├── storage/
 │   ├── store.go       # Storage SPI & domain types
 │   ├── storagetest/   # Conformance test suite + FaultyStore chaos wrapper
@@ -195,7 +200,7 @@ Contract rules every backend must follow:
 - **Step-Level Retry with Durable Backoff**: Each `Step` supports its own `RetryPolicy` and `NonRetryableError`. Failed retryable attempts are persisted and the execution parks as `pending` with `wakeup_at = now + backoff` (releasing the worker slot and working instantaneously with virtual clocks). `Execution.MaxAttempts` bounds consecutive crashes without progress.
 - **Buffered Signal Inbox**: `WaitForEvent` consumes signals FIFO per `(ExecutionID, Name)` even if delivered before the workflow parks, marking `ConsumedSeq` on consumption, with optional timeout returning `ErrTimeout`.
 - **`Version` Primitive**: Temporal-style `Version(ctx, changeID, minSupported, maxSupported) int` recorded in the journal and validated against `[minSupported, maxSupported]` on replay.
-- **Cooperative Cancellation**: `RenewLease` signals cancellation (`ErrExecutionCanceled`) to the Heartbeater, which tells the Runner to cancel the active `Step`'s `context.Context`.
+- **Cooperative Cancellation**: `RenewLease` signals cancellation (`ErrExecutionCanceled`) to the Heartbeater, which tells the Runner to cancel the active `Step`'s `context.Context`. A step that still finishes successfully is recorded before the execution becomes `canceled`.
 - **Wakeup & Dependencies**: Configurable worker `PollInterval` plus an in-process wake channel in Embedded mode. Core, SDK, `memory`, `storagetest`, and `durabletest` have zero external dependencies (using `log/slog` and lightweight observability hooks); only `storage/postgres` pulls `jackc/pgx/v5` with `//go:embed` SQL migrations.
 - **CLI & Local Replay**: `camille` CLI connects directly to Postgres via `--dsn`/`CAMILLE_DSN` for `inspect` (`--json`, `--export`), `cancel`, and `retry`, paired with `durabletest.ReplayFromJSON` for local determinism testing against user workflow code.
 

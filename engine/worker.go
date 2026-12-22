@@ -1,0 +1,141 @@
+package engine
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"github.com/edmlovers/camille/storage"
+)
+
+type worker struct {
+	cfg    Config
+	lookup func(name string) (WorkflowFunc, bool)
+	wake   func()
+
+	accepting context.Context
+	working   context.Context
+	interrupt context.CancelCauseFunc
+	abandon   context.CancelCauseFunc
+	stopBeats context.CancelFunc
+
+	storage      *workerStorage
+	checkpointer *checkpointer
+	heartbeater  *heartbeater
+
+	checkpointing sync.WaitGroup
+	beating       sync.WaitGroup
+}
+
+func (e *Engine) newWorker(accepting context.Context) *worker {
+	detached := context.WithoutCancel(accepting)
+	working, interrupt := context.WithCancelCause(detached)
+	storing, abandon := context.WithCancelCause(detached)
+	beating, stopBeats := context.WithCancel(detached)
+	store := newWorkerStorage(e.proto, e.cfg.LeaseTTL)
+	w := &worker{
+		cfg:          e.cfg,
+		lookup:       e.lookup,
+		wake:         e.Notify,
+		accepting:    accepting,
+		working:      working,
+		interrupt:    interrupt,
+		abandon:      abandon,
+		stopBeats:    stopBeats,
+		storage:      store,
+		checkpointer: newCheckpointer(storing, store),
+		heartbeater:  newHeartbeater(beating, store, e.cfg.LeaseTTL),
+	}
+	w.checkpointing.Go(w.checkpointer.run)
+	w.beating.Go(w.heartbeater.run)
+	return w
+}
+
+func (w *worker) stop(settled <-chan struct{}, grace time.Duration) (abandoned bool) {
+	if !waitWithin(settled, grace) {
+		w.interrupt(errShutdown)
+		if !waitWithin(settled, w.cfg.ShutdownCancelTimeout) {
+			abandoned = true
+			w.abandon(errAbandoned)
+			w.cfg.Logger.Error("camille: stopped with executions still held; they will be recovered after their leases expire")
+		}
+	}
+	close(w.checkpointer.stop)
+	w.checkpointing.Wait()
+	w.stopBeats()
+	w.beating.Wait()
+	w.interrupt(errShutdown)
+	w.abandon(errAbandoned)
+	return abandoned
+}
+
+func (e *Engine) Run(ctx context.Context) error {
+	w := e.newWorker(ctx)
+	slots := make(chan struct{}, e.cfg.MaxConcurrency)
+	for range e.cfg.MaxConcurrency {
+		slots <- struct{}{}
+	}
+	claimed := make(chan storage.Execution)
+	poller := &poller{
+		storage:      w.storage,
+		workerID:     e.cfg.WorkerID,
+		queue:        e.cfg.Queue,
+		leaseTTL:     e.cfg.LeaseTTL,
+		pollInterval: e.cfg.PollInterval,
+		workflows:    e.registeredNames,
+		logger:       e.cfg.Logger,
+		wake:         e.wakeCh,
+		slots:        slots,
+		claimed:      claimed,
+	}
+	recoverer := &recoverer{storage: w.storage, queue: e.cfg.Queue, logger: e.cfg.Logger, wake: e.Notify}
+	runner := &runner{worker: w, slots: slots, claimed: claimed}
+
+	var components sync.WaitGroup
+	components.Go(func() { recoverer.run(w.accepting) })
+	components.Go(func() { poller.run(w.accepting, w.working) })
+	components.Go(runner.run)
+	settled := make(chan struct{})
+	go func() {
+		defer close(settled)
+		components.Wait()
+	}()
+
+	<-ctx.Done()
+	w.stop(settled, e.cfg.ShutdownGracePeriod)
+	return nil
+}
+
+func (e *Engine) ProcessOnce(ctx context.Context, limit int) (int, error) {
+	if limit <= 0 {
+		limit = e.cfg.MaxConcurrency
+	}
+	claimed, err := e.recoverAndClaim(ctx, limit)
+	if err != nil || len(claimed) == 0 {
+		return 0, err
+	}
+
+	w := e.newWorker(ctx)
+	turns := make([]*turn, len(claimed))
+	for i, claim := range claimed {
+		turns[i] = w.beginTurn(claim.Execution)
+	}
+	settled := make(chan struct{})
+	go func() {
+		defer close(settled)
+		for _, t := range turns {
+			var running sync.WaitGroup
+			running.Go(t.run)
+			running.Wait()
+		}
+	}()
+
+	select {
+	case <-settled:
+	case <-ctx.Done():
+	}
+	if w.stop(settled, 0) {
+		return len(claimed), context.Cause(ctx)
+	}
+	return len(claimed), nil
+}

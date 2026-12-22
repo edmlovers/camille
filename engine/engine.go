@@ -2,21 +2,16 @@ package engine
 
 import (
 	"context"
-	"crypto/rand"
-	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/edmlovers/camille/protocol"
 	"github.com/edmlovers/camille/storage"
 )
-
-const recoverBatchSize = 100
 
 type Config struct {
 	WorkerID       string
@@ -28,6 +23,10 @@ type Config struct {
 	Codec          Codec
 	Logger         *slog.Logger
 	Hooks          Hooks
+
+	MismatchBackoff       RetryPolicy
+	ShutdownGracePeriod   time.Duration
+	ShutdownCancelTimeout time.Duration
 }
 
 func (c *Config) withDefaults() Config {
@@ -58,6 +57,15 @@ func (c *Config) withDefaults() Config {
 	}
 	if out.Hooks == nil {
 		out.Hooks = NopHooks{}
+	}
+	if out.MismatchBackoff == (RetryPolicy{}) {
+		out.MismatchBackoff = RetryPolicy{InitialInterval: 30 * time.Second, MaxInterval: 10 * time.Minute}
+	}
+	if out.ShutdownGracePeriod <= 0 {
+		out.ShutdownGracePeriod = 20 * time.Second
+	}
+	if out.ShutdownCancelTimeout <= 0 {
+		out.ShutdownCancelTimeout = 5 * time.Second
 	}
 	return out
 }
@@ -136,267 +144,4 @@ func (e *Engine) recoverAndClaim(ctx context.Context, limit int) ([]storage.Clai
 		}
 	}
 	return e.proto.ClaimExecutions(ctx, e.cfg.WorkerID, e.cfg.Queue, e.registeredNames(), e.cfg.LeaseTTL, limit)
-}
-
-func (e *Engine) Run(ctx context.Context) error {
-	sem := make(chan struct{}, e.cfg.MaxConcurrency)
-	var wg sync.WaitGroup
-
-	ticker := time.NewTicker(e.cfg.PollInterval)
-	defer ticker.Stop()
-
-	claimAndDispatch := func() {
-		avail := cap(sem) - len(sem)
-		if avail <= 0 {
-			return
-		}
-		claimed, err := e.recoverAndClaim(ctx, avail)
-		if err != nil {
-			if ctx.Err() == nil {
-				e.cfg.Logger.Error("camille: claim executions failed", "error", err)
-			}
-			return
-		}
-		for _, c := range claimed {
-			sem <- struct{}{}
-			wg.Add(1)
-			go func(exec storage.Execution) {
-				defer wg.Done()
-				defer func() { <-sem }()
-				e.executeTurn(context.WithoutCancel(ctx), exec)
-			}(c.Execution)
-		}
-	}
-
-	claimAndDispatch()
-
-	for {
-		select {
-		case <-ctx.Done():
-			wg.Wait()
-			return nil
-		case <-e.wakeCh:
-			claimAndDispatch()
-		case <-ticker.C:
-			claimAndDispatch()
-		}
-	}
-}
-
-func (e *Engine) ProcessOnce(ctx context.Context, limit int) (int, error) {
-	if limit <= 0 {
-		limit = e.cfg.MaxConcurrency
-	}
-	claimed, err := e.recoverAndClaim(ctx, limit)
-	if err != nil {
-		return 0, err
-	}
-	for _, c := range claimed {
-		e.executeTurn(ctx, c.Execution)
-	}
-	return len(claimed), nil
-}
-
-func (e *Engine) executeTurn(parentCtx context.Context, exec storage.Execution) {
-	start := e.cfg.Clock.Now()
-	e.cfg.Hooks.OnTurnStart(parentCtx, exec)
-
-	logger := e.cfg.Logger.With("execution_id", exec.ID, "workflow", exec.WorkflowName, "lease_token", exec.LeaseToken)
-
-	wf, ok := e.lookup(exec.WorkflowName)
-	if !ok {
-		errMsg := fmt.Sprintf("%s: %q", ErrWorkflowNotRegistered.Error(), exec.WorkflowName)
-		_, _ = e.proto.CommitTurn(parentCtx, storage.CommitTurnRequest{
-			ExecutionID:     exec.ID,
-			CommitID:        rand.Text(),
-			LeaseToken:      exec.LeaseToken,
-			ExpectedVersion: exec.Version,
-			NewStatus:       storage.StatusFailed,
-			Error:           errMsg,
-		})
-		e.cfg.Hooks.OnTurnEnd(parentCtx, exec, storage.StatusFailed, e.cfg.Clock.Now().Sub(start), ErrWorkflowNotRegistered)
-		return
-	}
-
-	journal, err := e.proto.LoadJournal(parentCtx, exec.ID)
-	if err != nil {
-		logger.Error("camille: failed to load journal", "error", err)
-		e.cfg.Hooks.OnTurnEnd(parentCtx, exec, exec.Status, e.cfg.Clock.Now().Sub(start), err)
-		return
-	}
-
-	turnCtx, cancelTurn := context.WithCancel(parentCtx)
-	defer cancelTurn()
-
-	var execCanceled atomic.Bool
-	var staleLease atomic.Bool
-
-	hbStop := make(chan struct{})
-	hbDone := make(chan struct{})
-	hbInterval := e.cfg.LeaseTTL / 3
-	if hbInterval < 10*time.Millisecond {
-		hbInterval = 10 * time.Millisecond
-	}
-	go func() {
-		defer close(hbDone)
-		t := time.NewTicker(hbInterval)
-		defer t.Stop()
-		for {
-			select {
-			case <-hbStop:
-				return
-			case <-turnCtx.Done():
-				return
-			case <-t.C:
-				err := e.proto.RenewLease(turnCtx, exec.ID, exec.LeaseToken, e.cfg.LeaseTTL)
-				if err == nil {
-					continue
-				}
-				if errors.Is(err, storage.ErrExecutionCanceled) {
-					execCanceled.Store(true)
-					cancelTurn()
-					return
-				}
-				if errors.Is(err, storage.ErrStaleLease) {
-					staleLease.Store(true)
-					cancelTurn()
-					return
-				}
-			}
-		}
-	}()
-
-	stopHeartbeat := func() {
-		close(hbStop)
-		<-hbDone
-	}
-
-	wctx := &WorkflowContext{
-		ctx:          turnCtx,
-		exec:         exec,
-		version:      exec.Version,
-		journal:      journal,
-		proto:        e.proto,
-		clock:        e.cfg.Clock,
-		codec:        e.cfg.Codec,
-		logger:       logger,
-		hooks:        e.cfg.Hooks,
-		leaseTTL:     e.cfg.LeaseTTL,
-		execCanceled: &execCanceled,
-		staleLease:   &staleLease,
-	}
-
-	commit := func(req storage.CommitTurnRequest) (storage.CommitTurnResult, error) {
-		req.ExecutionID = exec.ID
-		req.CommitID = rand.Text()
-		req.LeaseToken = exec.LeaseToken
-		req.ExpectedVersion = wctx.version
-		return e.proto.CommitTurn(parentCtx, req)
-	}
-
-	var (
-		finalStatus = storage.StatusRunning
-		finalErr    error
-	)
-
-	func() {
-		defer func() {
-			stopHeartbeat()
-			if r := recover(); r != nil {
-				switch v := r.(type) {
-				case suspendWait:
-					finalStatus = storage.StatusWaiting
-					res, cerr := commit(storage.CommitTurnRequest{
-						NewStatus:     storage.StatusWaiting,
-						WakeupAt:      v.wakeupAt,
-						WaitingSignal: v.waitingSignal,
-						Events:        v.events,
-					})
-					if cerr != nil && !errors.Is(cerr, storage.ErrStaleLease) {
-						finalErr = cerr
-						logger.Error("camille: commit wait failed", "error", cerr)
-					} else if res.WokenBySignal {
-						finalStatus = storage.StatusPending
-					}
-
-				case suspendRetry:
-					finalStatus = storage.StatusPending
-					wakeup := v.wakeupAt
-					_, cerr := commit(storage.CommitTurnRequest{
-						NewStatus: storage.StatusPending,
-						WakeupAt:  &wakeup,
-						Events:    []storage.JournalEvent{v.event},
-					})
-					if cerr != nil && !errors.Is(cerr, storage.ErrStaleLease) {
-						finalErr = cerr
-						logger.Error("camille: commit retry failed", "error", cerr)
-					}
-
-				case suspendCancel:
-					finalStatus = storage.StatusCanceled
-					_, cerr := commit(storage.CommitTurnRequest{
-						NewStatus: storage.StatusCanceled,
-					})
-					if cerr != nil && !errors.Is(cerr, storage.ErrStaleLease) {
-						finalErr = cerr
-					}
-
-				case suspendStaleLease:
-					finalStatus = exec.Status
-					finalErr = storage.ErrStaleLease
-					logger.Warn("camille: lease lost during turn, discarding")
-
-				case abortDeterminism:
-					finalStatus = storage.StatusFailed
-					finalErr = v.err
-					_, _ = commit(storage.CommitTurnRequest{
-						NewStatus: storage.StatusFailed,
-						Error:     v.err.Error(),
-					})
-
-				default:
-					finalStatus = storage.StatusFailed
-					finalErr = fmt.Errorf("workflow panic: %v", r)
-					_, _ = commit(storage.CommitTurnRequest{
-						NewStatus: storage.StatusFailed,
-						Error:     finalErr.Error(),
-					})
-				}
-			}
-		}()
-
-		out, wfErr := wf(wctx, exec.Input)
-
-		if staleLease.Load() {
-			panic(suspendStaleLease{})
-		}
-		if execCanceled.Load() {
-			panic(suspendCancel{})
-		}
-
-		if wfErr != nil {
-			finalStatus = storage.StatusFailed
-			finalErr = wfErr
-			_, cerr := commit(storage.CommitTurnRequest{
-				NewStatus: storage.StatusFailed,
-				Error:     wfErr.Error(),
-			})
-			if cerr != nil && !errors.Is(cerr, storage.ErrStaleLease) {
-				logger.Error("camille: commit failed status error", "error", cerr)
-			}
-			return
-		}
-
-		finalStatus = storage.StatusCompleted
-		_, cerr := commit(storage.CommitTurnRequest{
-			NewStatus: storage.StatusCompleted,
-			Output:    out,
-		})
-		if cerr != nil && !errors.Is(cerr, storage.ErrStaleLease) {
-			finalErr = cerr
-			logger.Error("camille: commit completed status error", "error", cerr)
-		}
-	}()
-
-	e.cfg.Hooks.OnTurnEnd(parentCtx, exec, finalStatus, e.cfg.Clock.Now().Sub(start), finalErr)
 }

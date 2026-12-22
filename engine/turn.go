@@ -1,0 +1,307 @@
+package engine
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/edmlovers/camille/storage"
+)
+
+const unrecordableFailure = "camille: the store permanently rejected this execution's result and its error text"
+
+var (
+	errShutdown  = errors.New("camille: worker is shutting down")
+	errAbandoned = errors.New("camille: worker stopped before the execution was settled")
+)
+
+func recordableText(text string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(text, "\uFFFD"), "\x00", "\uFFFD")
+}
+
+func interruptionOf(ctx context.Context) error {
+	cause := context.Cause(ctx)
+	if errors.Is(cause, context.DeadlineExceeded) {
+		return nil
+	}
+	return cause
+}
+
+type ending struct {
+	commit *storage.CommitTurnRequest
+	err    error
+}
+
+func completedEnding(output []byte) ending {
+	return ending{commit: &storage.CommitTurnRequest{NewStatus: storage.StatusCompleted, Output: output}}
+}
+
+func failedEnding(err error) ending {
+	return ending{
+		commit: &storage.CommitTurnRequest{NewStatus: storage.StatusFailed, Error: recordableText(err.Error())},
+		err:    err,
+	}
+}
+
+func canceledEnding() ending {
+	return ending{commit: &storage.CommitTurnRequest{NewStatus: storage.StatusCanceled}}
+}
+
+func releasedEnding() ending {
+	return ending{commit: &storage.CommitTurnRequest{NewStatus: storage.StatusPending}, err: errShutdown}
+}
+
+func unrecordedEnding(err error) ending {
+	return ending{err: err}
+}
+
+func endingFor(err error) ending {
+	switch {
+	case errors.Is(err, storage.ErrPermanent):
+		return failedEnding(err)
+	case errors.Is(err, storage.ErrExecutionCanceled):
+		return canceledEnding()
+	case errors.Is(err, errShutdown):
+		return releasedEnding()
+	default:
+		return unrecordedEnding(err)
+	}
+}
+
+func (e ending) afterRejection(err error) ending {
+	switch {
+	case errors.Is(err, storage.ErrPermanent) && e.commit.NewStatus == storage.StatusFailed:
+		if e.commit.Error == unrecordableFailure {
+			return unrecordedEnding(err)
+		}
+		fallback := failedEnding(errors.New(unrecordableFailure))
+		fallback.err = e.err
+		return fallback
+	case errors.Is(err, storage.ErrExecutionCanceled) && e.commit.NewStatus == storage.StatusCanceled:
+		return unrecordedEnding(err)
+	default:
+		return endingFor(err)
+	}
+}
+
+type turn struct {
+	exec     storage.Execution
+	version  int64
+	attempt  int
+	ctx      context.Context
+	finish   func()
+	draining <-chan struct{}
+	worker   *worker
+	logger   *slog.Logger
+}
+
+func (t *turn) isDraining() bool {
+	select {
+	case <-t.draining:
+		return true
+	default:
+		return false
+	}
+}
+
+func (t *turn) commit(req storage.CommitTurnRequest) error {
+	req.ExecutionID = t.exec.ID
+	req.CommitID = rand.Text()
+	req.LeaseToken = t.exec.LeaseToken
+	req.ExpectedVersion = t.version
+	result, err := t.worker.checkpointer.submit(req, t.logger)
+	if err != nil {
+		return err
+	}
+	t.version = result.NewVersion
+	if len(req.Events) > 0 {
+		t.attempt = 0
+	}
+	if result.WokenBySignal {
+		t.worker.wake()
+	}
+	return nil
+}
+
+func (t *turn) checkpoint(events []storage.JournalEvent, consume *storage.SignalConsumption) error {
+	return t.commit(storage.CommitTurnRequest{
+		NewStatus:     storage.StatusRunning,
+		KeepLease:     true,
+		LeaseTTL:      t.worker.cfg.LeaseTTL,
+		Events:        events,
+		ConsumeSignal: consume,
+	})
+}
+
+func (t *turn) loadJournal() ([]storage.JournalEvent, error) {
+	return untilAnswered(t.ctx, t.worker.storage, t.logger, "LoadJournal", func(ctx context.Context) ([]storage.JournalEvent, error) {
+		return t.worker.storage.proto.LoadJournal(ctx, t.exec.ID)
+	})
+}
+
+func (t *turn) unconsumedSignals(name string) ([]storage.Signal, error) {
+	return untilAnswered(t.ctx, t.worker.storage, t.logger, "ListUnconsumedSignals", func(ctx context.Context) ([]storage.Signal, error) {
+		return t.worker.storage.proto.ListUnconsumedSignals(ctx, t.exec.ID, name)
+	})
+}
+
+func (t *turn) mismatchEnding(err error) ending {
+	attempt := t.attempt + 1
+	wakeupAt := t.worker.cfg.Clock.Now().Add(t.worker.cfg.MismatchBackoff.Backoff(attempt))
+	t.logger.Error("camille: worker code does not match the execution, releasing it", "error", err, "attempt", attempt, "retry_at", wakeupAt)
+	return ending{
+		commit: &storage.CommitTurnRequest{
+			NewStatus:    storage.StatusPending,
+			CountAttempt: true,
+			WakeupAt:     &wakeupAt,
+			Error:        recordableText(err.Error()),
+		},
+		err: err,
+	}
+}
+
+func (t *turn) endingForPanic(recovered any) ending {
+	switch v := recovered.(type) {
+	case suspendWait:
+		return ending{commit: &storage.CommitTurnRequest{
+			NewStatus:     storage.StatusWaiting,
+			WakeupAt:      v.wakeupAt,
+			WaitingSignal: v.waitingSignal,
+			Events:        v.events,
+		}}
+	case suspendRetry:
+		return ending{commit: &storage.CommitTurnRequest{
+			NewStatus: storage.StatusPending,
+			WakeupAt:  &v.wakeupAt,
+			Events:    []storage.JournalEvent{v.event},
+		}}
+	case interrupted:
+		return endingFor(v.cause)
+	case abortDeterminism:
+		return t.mismatchEnding(v.err)
+	}
+	if cause := interruptionOf(t.ctx); cause != nil {
+		return endingFor(cause)
+	}
+	return failedEnding(fmt.Errorf("workflow panic: %v", recovered))
+}
+
+func (t *turn) play() (end ending) {
+	if cause := interruptionOf(t.ctx); cause != nil {
+		return endingFor(cause)
+	}
+	if t.isDraining() {
+		return releasedEnding()
+	}
+	workflow, registered := t.worker.lookup(t.exec.WorkflowName)
+	if !registered {
+		return t.mismatchEnding(fmt.Errorf("%w: %q", ErrWorkflowNotRegistered, t.exec.WorkflowName))
+	}
+	journal, err := t.loadJournal()
+	if err != nil {
+		return endingFor(err)
+	}
+
+	cfg := t.worker.cfg
+	wctx := &WorkflowContext{
+		ctx:     t.ctx,
+		exec:    t.exec,
+		journal: journal,
+		turn:    t,
+		clock:   cfg.Clock,
+		codec:   cfg.Codec,
+		logger:  t.logger,
+		hooks:   cfg.Hooks,
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			end = t.endingForPanic(recovered)
+		}
+	}()
+
+	output, err := workflow(wctx, t.exec.Input)
+	cause := interruptionOf(t.ctx)
+	if cause != nil && (err != nil || !errors.Is(cause, errShutdown)) {
+		return endingFor(cause)
+	}
+	if mismatch := wctx.unreplayedEvent(); mismatch != nil {
+		return t.mismatchEnding(mismatch)
+	}
+	if err != nil {
+		return failedEnding(err)
+	}
+	return completedEnding(output)
+}
+
+func (t *turn) settle(end ending) (storage.ExecutionStatus, error) {
+	for end.commit != nil {
+		attempt := t.attempt + 1
+		err := t.commit(*end.commit)
+		if err == nil {
+			if end.commit.CountAttempt && t.exec.MaxAttempts > 0 && attempt >= t.exec.MaxAttempts {
+				return storage.StatusFailed, end.err
+			}
+			return end.commit.NewStatus, end.err
+		}
+		t.logger.Error("camille: the store rejected the end of a turn", "status", end.commit.NewStatus, "rejection", err, "error", end.commit.Error)
+		end = end.afterRejection(err)
+	}
+	t.logger.Warn("camille: turn ended without recording anything", "error", end.err)
+	return t.exec.Status, end.err
+}
+
+func (t *turn) run() {
+	defer t.finish()
+	hooks, clock := t.worker.cfg.Hooks, t.worker.cfg.Clock
+	hookCtx := context.WithoutCancel(t.ctx)
+	start := clock.Now()
+	hooks.OnTurnStart(hookCtx, t.exec)
+	status, err := t.settle(t.play())
+	hooks.OnTurnEnd(hookCtx, t.exec, status, clock.Now().Sub(start), err)
+}
+
+func (w *worker) beginTurn(exec storage.Execution) *turn {
+	logger := w.cfg.Logger.With("execution_id", exec.ID, "workflow", exec.WorkflowName, "lease_token", exec.LeaseToken)
+	turnCtx, interrupt := context.WithCancelCause(w.working)
+	leaseCtx, releaseLease := context.WithCancel(w.heartbeater.ctx)
+	w.heartbeater.watch(heldLease{
+		ctx:         leaseCtx,
+		executionID: exec.ID,
+		token:       exec.LeaseToken,
+		interrupt:   interrupt,
+		logger:      logger,
+	})
+	return &turn{
+		exec:     exec,
+		version:  exec.Version,
+		attempt:  exec.Attempt,
+		ctx:      turnCtx,
+		draining: w.accepting.Done(),
+		worker:   w,
+		logger:   logger,
+		finish: func() {
+			releaseLease()
+			interrupt(nil)
+		},
+	}
+}
+
+func waitWithin(done <-chan struct{}, limit time.Duration) bool {
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+	}
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
+}

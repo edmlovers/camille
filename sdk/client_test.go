@@ -1,0 +1,108 @@
+package sdk_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/edmlovers/camille/protocol"
+	"github.com/edmlovers/camille/sdk"
+	"github.com/edmlovers/camille/storage"
+	"github.com/edmlovers/camille/storage/memory"
+	"github.com/edmlovers/camille/storage/storagetest"
+)
+
+var greeting = sdk.NewWorkflow("greeting", func(*sdk.Context, struct{}) (string, error) { return "hi", nil })
+
+func withFaultyClient(t *testing.T, scenario func(t *testing.T, faults *storagetest.FaultyStore, store storage.Store, client *sdk.Client)) {
+	synctest.Test(t, func(t *testing.T) {
+		store := memory.New(storage.RealClock{})
+		faults := storagetest.NewFaultyStore(store)
+		scenario(t, faults, store, sdk.NewClient(protocol.NewInProcessTransport(faults, nil), nil))
+	})
+}
+
+func TestStartRetriedAfterDroppedResponseCreatesOneExecution(t *testing.T) {
+	withFaultyClient(t, func(t *testing.T, faults *storagetest.FaultyStore, store storage.Store, client *sdk.Client) {
+		faults.Fail(storagetest.Target{Method: storagetest.MethodCreateExecution, Times: 1})
+		faults.DropResponse(storagetest.Target{Method: storagetest.MethodCreateExecution, Times: 2})
+		handle, err := sdk.Start(context.Background(), client, greeting, struct{}{})
+		if err != nil || !handle.Created {
+			t.Fatalf("Start: created=%v err=%v", handle.Created, err)
+		}
+		all, err := store.ListExecutions(context.Background(), storage.ListExecutionsFilter{})
+		if err != nil || len(all) != 1 || all[0].ID != handle.ID {
+			t.Fatalf("expected one execution %s, got %+v err=%v", handle.ID, all, err)
+		}
+	})
+}
+
+func TestSignalRetriedAfterDroppedResponseIsDeliveredOnce(t *testing.T) {
+	withFaultyClient(t, func(t *testing.T, faults *storagetest.FaultyStore, store storage.Store, client *sdk.Client) {
+		handle, err := sdk.Start(context.Background(), client, greeting, struct{}{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		faults.DropResponse(storagetest.Target{Method: storagetest.MethodDeliverSignal, Times: 2})
+		if err := sdk.Signal(context.Background(), client, handle.ID, "", "go", 1); err != nil {
+			t.Fatalf("Signal: %v", err)
+		}
+		signals, err := store.ListUnconsumedSignals(context.Background(), handle.ID, "go")
+		if err != nil || len(signals) != 1 {
+			t.Fatalf("expected one signal, got %+v err=%v", signals, err)
+		}
+	})
+}
+
+func TestClientCallsGiveUpDuringAnOutage(t *testing.T) {
+	calls := map[string]func(ctx context.Context, client *sdk.Client) error{
+		"Start": func(ctx context.Context, client *sdk.Client) error {
+			_, err := sdk.Start(ctx, client, greeting, struct{}{})
+			return err
+		},
+		"Signal": func(ctx context.Context, client *sdk.Client) error {
+			return sdk.Signal(ctx, client, "any", "sig", "go", 1)
+		},
+	}
+	faultsByName := map[string]func(*storagetest.FaultyStore){
+		"Rejecting": func(faults *storagetest.FaultyStore) { faults.StartOutage() },
+		"Hanging":   func(faults *storagetest.FaultyStore) { faults.Hold(storagetest.Target{}) },
+	}
+	for callName, call := range calls {
+		for faultName, inject := range faultsByName {
+			t.Run(callName+"/"+faultName, func(t *testing.T) {
+				withFaultyClient(t, func(t *testing.T, faults *storagetest.FaultyStore, _ storage.Store, client *sdk.Client) {
+					inject(faults)
+					began := time.Now()
+					if err := call(context.Background(), client); err == nil {
+						t.Fatal("expected an error during an outage")
+					}
+					if elapsed := time.Since(began); elapsed == 0 || elapsed > 10*time.Second {
+						t.Fatalf("expected a brief retry, took %s", elapsed)
+					}
+
+					ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+					defer cancel()
+					began = time.Now()
+					if err := call(ctx, client); !errors.Is(err, context.DeadlineExceeded) || time.Since(began) != 20*time.Millisecond {
+						t.Fatalf("expected the caller's deadline to be honoured, got %v after %s", err, time.Since(began))
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestClientDoesNotRetryDefiniteAnswers(t *testing.T) {
+	withFaultyClient(t, func(t *testing.T, _ *storagetest.FaultyStore, _ storage.Store, client *sdk.Client) {
+		began := time.Now()
+		if err := sdk.Signal(context.Background(), client, "missing", "sig", "go", 1); !errors.Is(err, storage.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound, got %v", err)
+		}
+		if elapsed := time.Since(began); elapsed != 0 {
+			t.Fatalf("retried a definite answer for %s", elapsed)
+		}
+	})
+}

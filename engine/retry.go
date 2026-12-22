@@ -32,11 +32,15 @@ func (p RetryPolicy) Backoff(attempt int) time.Duration {
 		coeff = 2.0
 	}
 	mult := math.Pow(coeff, float64(attempt-1))
-	d := time.Duration(float64(base) * mult)
-	if p.MaxInterval > 0 && d > p.MaxInterval {
-		return p.MaxInterval
+	limit := p.MaxInterval
+	if limit <= 0 {
+		limit = math.MaxInt64
 	}
-	return d
+	d := float64(base) * mult
+	if d >= float64(limit) {
+		return limit
+	}
+	return time.Duration(d)
 }
 
 type StepOptions struct {

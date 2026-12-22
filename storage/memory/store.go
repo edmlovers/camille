@@ -12,7 +12,7 @@ import (
 )
 
 type Store struct {
-	mu         sync.Mutex
+	mu         *sync.Mutex
 	clock      storage.Clock
 	executions map[string]*storage.Execution
 	journals   map[string][]storage.JournalEvent
@@ -25,12 +25,19 @@ func New(clock storage.Clock) *Store {
 		clock = storage.RealClock{}
 	}
 	return &Store{
+		mu:         new(sync.Mutex),
 		clock:      clock,
 		executions: make(map[string]*storage.Execution),
 		journals:   make(map[string][]storage.JournalEvent),
 		signals:    make(map[string][]storage.Signal),
 		signalIDs:  make(map[string]map[string]struct{}),
 	}
+}
+
+func (s *Store) WithClock(clock storage.Clock) *Store {
+	shared := *s
+	shared.clock = clock
+	return &shared
 }
 
 func cloneTimePtr(t *time.Time) *time.Time {

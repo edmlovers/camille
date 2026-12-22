@@ -48,6 +48,9 @@ func Replay(ctx context.Context, execID string, wf WorkflowFunc, input []byte, j
 	}()
 
 	out, wfErr := wf(wctx, input)
+	if mismatch := wctx.unreplayedEvent(); mismatch != nil {
+		return ReplayResult{}, mismatch
+	}
 	return ReplayResult{
 		Completed:   true,
 		Output:      out,
