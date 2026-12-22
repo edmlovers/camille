@@ -13,6 +13,9 @@ type (
 	RetryPolicy      = engine.RetryPolicy
 	DeterminismError = engine.DeterminismError
 	StepError        = engine.StepError
+
+	PayloadTooLargeError = engine.PayloadTooLargeError
+	JournalTooLongError  = engine.JournalTooLongError
 )
 
 var (
