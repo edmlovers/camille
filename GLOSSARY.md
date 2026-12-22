@@ -1,0 +1,49 @@
+# Camille
+
+Core domain vocabulary for Camille, a durable execution engine with turn-based journal replay and pluggable storage.
+
+## Language
+
+**Execution**:
+A single durable run of a workflow with a unique identity, input, lifecycle status, and append-only history.
+_Avoid_: Job, task, workflow instance, run
+
+**Turn**:
+One continuous stretch of work on an **Execution** under a single **Lease**, spanning any number of steps and **Checkpoint**s until the **Execution** parks, reaches a terminal state, or the **Lease** is lost.
+_Avoid_: Tick, cycle, batch
+
+**Journal Event**:
+An immutable, sequentially numbered record appended to an **Execution**'s history to capture the outcome of a durable primitive for deterministic replay.
+_Avoid_: Log entry, audit event, history item
+
+**Checkpoint**:
+A durable write of new **Journal Event**s that storage has acknowledged, before which the **Execution** may not advance.
+_Avoid_: Snapshot, savepoint, sync
+
+**Attempt**:
+The count of consecutive unproductive claims of an **Execution**, ended by **Lease** expiry or a journal mismatch, with no new **Journal Event** in between; reaching the limit marks the **Execution** as a poison pill.
+_Avoid_: Retry count, step attempt
+
+**At-Most-Once Step**:
+A step that is never run again once started, even when its outcome is unknown.
+_Avoid_: Exactly-once step, non-retryable step
+
+**Lease**:
+A time-bounded exclusive claim held by a worker over a running **Execution**, extended periodically by heartbeat renewal.
+_Avoid_: Lock, reservation
+
+**Fencing Token**:
+A monotonically increasing number (`LeaseToken`) issued on each **Lease** claim and checked on every renewal and **Turn** commit to reject stale zombie workers.
+_Avoid_: Lock token, generation ID
+
+**Signal**:
+An external, idempotently delivered message addressed to an **Execution** by name and consumed in FIFO order.
+_Avoid_: Event, webhook, message
+
+**Queue**:
+A logical routing partition used to group **Execution**s and scope **Idempotency Key** uniqueness and worker polling.
+_Avoid_: Topic, channel, pool
+
+**Idempotency Key**:
+An optional caller-supplied key, unique within a **Queue**, that prevents duplicate **Execution** creation on retried triggers.
+_Avoid_: Deduplication key, request ID
