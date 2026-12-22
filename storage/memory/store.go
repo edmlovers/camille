@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -125,14 +126,49 @@ func (s *Store) CreateExecution(ctx context.Context, exec storage.Execution) (st
 	return cloneExecution(&stored), true, nil
 }
 
-func (s *Store) ClaimExecutions(ctx context.Context, workerID string, queue string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error) {
+func (s *Store) oldestFirst(queue string) []*storage.Execution {
+	executions := make([]*storage.Execution, 0, len(s.executions))
+	for _, exec := range s.executions {
+		if exec.Queue == queue {
+			executions = append(executions, exec)
+		}
+	}
+	sort.Slice(executions, func(i, j int) bool {
+		if !executions[i].CreatedAt.Equal(executions[j].CreatedAt) {
+			return executions[i].CreatedAt.Before(executions[j].CreatedAt)
+		}
+		return executions[i].ID < executions[j].ID
+	})
+	return executions
+}
+
+func isReady(exec *storage.Execution, now time.Time) bool {
+	switch exec.Status {
+	case storage.StatusPending:
+		return exec.WakeupAt == nil || !exec.WakeupAt.After(now)
+	case storage.StatusWaiting:
+		return exec.WakeupAt != nil && !exec.WakeupAt.After(now)
+	default:
+		return false
+	}
+}
+
+func isLeaseExpired(exec *storage.Execution, now time.Time) bool {
+	return exec.Status == storage.StatusRunning && exec.LeaseExpiresAt != nil && !exec.LeaseExpiresAt.After(now)
+}
+
+func attemptsExhausted(exec *storage.Execution) bool {
+	return exec.MaxAttempts > 0 && exec.Attempt >= exec.MaxAttempts
+}
+
+func (s *Store) ClaimExecutions(ctx context.Context, workerID string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if queue == "" {
 		queue = storage.DefaultQueue
 	}
-	if limit <= 0 {
+	if limit <= 0 || len(workflowNames) == 0 {
 		return nil, nil
 	}
 
@@ -140,76 +176,13 @@ func (s *Store) ClaimExecutions(ctx context.Context, workerID string, queue stri
 	defer s.mu.Unlock()
 
 	now := s.clock.Now()
-
-	candidates := make([]*storage.Execution, 0, len(s.executions))
-	for _, exec := range s.executions {
-		if exec.Queue != queue {
-			continue
-		}
-		candidates = append(candidates, exec)
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if !candidates[i].CreatedAt.Equal(candidates[j].CreatedAt) {
-			return candidates[i].CreatedAt.Before(candidates[j].CreatedAt)
-		}
-		return candidates[i].ID < candidates[j].ID
-	})
-
-	claimed := make([]storage.ClaimedExecution, 0, limit)
-	for _, exec := range candidates {
+	var claimed []storage.ClaimedExecution
+	for _, exec := range s.oldestFirst(queue) {
 		if len(claimed) >= limit {
 			break
 		}
-
-		claimable := false
-		expiredLease := false
-
-		switch exec.Status {
-		case storage.StatusPending:
-			if exec.WakeupAt == nil || !exec.WakeupAt.After(now) {
-				claimable = true
-			}
-		case storage.StatusWaiting:
-			if exec.WakeupAt != nil && !exec.WakeupAt.After(now) {
-				claimable = true
-			}
-		case storage.StatusRunning:
-			if exec.LeaseExpiresAt != nil && !exec.LeaseExpiresAt.After(now) {
-				expiredLease = true
-				claimable = true
-			}
-		default:
+		if !isReady(exec, now) || !slices.Contains(workflowNames, exec.WorkflowName) {
 			continue
-		}
-
-		if !claimable {
-			continue
-		}
-
-		if expiredLease && exec.CancelRequested {
-			exec.Status = storage.StatusCanceled
-			exec.LeaseOwner = ""
-			exec.LeaseExpiresAt = nil
-			exec.WakeupAt = nil
-			exec.WaitingSignal = ""
-			exec.Version++
-			exec.UpdatedAt = now
-			continue
-		}
-
-		if expiredLease {
-			exec.Attempt++
-			if exec.MaxAttempts > 0 && exec.Attempt >= exec.MaxAttempts {
-				exec.Status = storage.StatusFailed
-				exec.Error = fmt.Sprintf("max execution attempts (%d) exceeded after lease expiry", exec.MaxAttempts)
-				exec.LeaseOwner = ""
-				exec.LeaseExpiresAt = nil
-				exec.WakeupAt = nil
-				exec.WaitingSignal = ""
-				exec.Version++
-				exec.UpdatedAt = now
-				continue
-			}
 		}
 
 		expires := now.Add(leaseTTL)
@@ -228,6 +201,49 @@ func (s *Store) ClaimExecutions(ctx context.Context, workerID string, queue stri
 	}
 
 	return claimed, nil
+}
+
+func (s *Store) RecoverExpired(ctx context.Context, queue string, limit int) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if queue == "" {
+		queue = storage.DefaultQueue
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.clock.Now()
+	recovered := 0
+	for _, exec := range s.oldestFirst(queue) {
+		if recovered >= limit {
+			break
+		}
+		if !isLeaseExpired(exec, now) {
+			continue
+		}
+
+		if exec.CancelRequested {
+			exec.Status = storage.StatusCanceled
+		} else {
+			exec.Status = storage.StatusPending
+			exec.Attempt++
+			if attemptsExhausted(exec) {
+				exec.Status = storage.StatusFailed
+				exec.Error = fmt.Sprintf("max execution attempts (%d) exceeded after lease expiry", exec.MaxAttempts)
+			}
+		}
+		exec.LeaseOwner = ""
+		exec.LeaseExpiresAt = nil
+		exec.WakeupAt = nil
+		exec.WaitingSignal = ""
+		exec.Version++
+		exec.UpdatedAt = now
+		recovered++
+	}
+
+	return recovered, nil
 }
 
 func (s *Store) RenewLease(ctx context.Context, execID string, leaseToken int64, leaseTTL time.Duration) error {

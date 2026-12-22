@@ -120,7 +120,9 @@ type ListExecutionsFilter struct {
 type Store interface {
 	CreateExecution(ctx context.Context, exec Execution) (stored Execution, created bool, err error)
 
-	ClaimExecutions(ctx context.Context, workerID string, queue string, leaseTTL time.Duration, limit int) ([]ClaimedExecution, error)
+	ClaimExecutions(ctx context.Context, workerID string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]ClaimedExecution, error)
+
+	RecoverExpired(ctx context.Context, queue string, limit int) (recovered int, err error)
 
 	RenewLease(ctx context.Context, execID string, leaseToken int64, leaseTTL time.Duration) error
 

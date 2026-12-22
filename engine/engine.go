@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,6 +14,8 @@ import (
 	"github.com/edmlovers/camille/protocol"
 	"github.com/edmlovers/camille/storage"
 )
+
+const recoverBatchSize = 100
 
 type Config struct {
 	WorkerID       string
@@ -114,6 +118,25 @@ func (e *Engine) lookup(name string) (WorkflowFunc, bool) {
 	return fn, ok
 }
 
+func (e *Engine) registeredNames() []string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return slices.Sorted(maps.Keys(e.workflows))
+}
+
+func (e *Engine) recoverAndClaim(ctx context.Context, limit int) ([]storage.ClaimedExecution, error) {
+	for {
+		recovered, err := e.proto.RecoverExpired(ctx, e.cfg.Queue, recoverBatchSize)
+		if err != nil {
+			return nil, fmt.Errorf("camille: recover expired leases: %w", err)
+		}
+		if recovered < recoverBatchSize {
+			break
+		}
+	}
+	return e.proto.ClaimExecutions(ctx, e.cfg.WorkerID, e.cfg.Queue, e.registeredNames(), e.cfg.LeaseTTL, limit)
+}
+
 func (e *Engine) Run(ctx context.Context) error {
 	sem := make(chan struct{}, e.cfg.MaxConcurrency)
 	var wg sync.WaitGroup
@@ -126,7 +149,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		if avail <= 0 {
 			return
 		}
-		claimed, err := e.proto.ClaimExecutions(ctx, e.cfg.WorkerID, e.cfg.Queue, e.cfg.LeaseTTL, avail)
+		claimed, err := e.recoverAndClaim(ctx, avail)
 		if err != nil {
 			if ctx.Err() == nil {
 				e.cfg.Logger.Error("camille: claim executions failed", "error", err)
@@ -163,7 +186,7 @@ func (e *Engine) ProcessOnce(ctx context.Context, limit int) (int, error) {
 	if limit <= 0 {
 		limit = e.cfg.MaxConcurrency
 	}
-	claimed, err := e.proto.ClaimExecutions(ctx, e.cfg.WorkerID, e.cfg.Queue, e.cfg.LeaseTTL, limit)
+	claimed, err := e.recoverAndClaim(ctx, limit)
 	if err != nil {
 		return 0, err
 	}
