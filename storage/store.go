@@ -37,6 +37,7 @@ type Execution struct {
 	Attempt         int
 	MaxAttempts     int
 	CancelRequested bool
+	LastCommitID    string
 	Input           []byte
 	Output          []byte
 	Error           string
@@ -56,6 +57,7 @@ const (
 	EventSignalReceived     EventType = "signal_received"
 	EventSignalTimedOut     EventType = "signal_timed_out"
 	EventVersionMarker      EventType = "version_marker"
+	EventRetryMarker        EventType = "retry_marker"
 )
 
 type JournalEvent struct {
@@ -90,10 +92,12 @@ type SignalConsumption struct {
 
 type CommitTurnRequest struct {
 	ExecutionID     string
+	CommitID        string
 	LeaseToken      int64
 	ExpectedVersion int64
 	NewStatus       ExecutionStatus
 	KeepLease       bool
+	CountAttempt    bool
 	LeaseTTL        time.Duration
 	WakeupAt        *time.Time
 	WaitingSignal   string

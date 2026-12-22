@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,6 +74,16 @@ func (w *WorkflowContext) nextSeq() int64 {
 	return int64(len(w.journal)) + 1
 }
 
+func (w *WorkflowContext) recordedEvent() (storage.JournalEvent, bool) {
+	for w.cursor < len(w.journal) && w.journal[w.cursor].Type == storage.EventRetryMarker {
+		w.cursor++
+	}
+	if w.cursor == len(w.journal) {
+		return storage.JournalEvent{}, false
+	}
+	return w.journal[w.cursor], true
+}
+
 func (w *WorkflowContext) checkAborted() {
 	if w.staleLease != nil && w.staleLease.Load() {
 		panic(suspendStaleLease{})
@@ -86,6 +97,7 @@ func (w *WorkflowContext) checkpoint(events []storage.JournalEvent, consume *sto
 	w.checkAborted()
 	res, err := w.proto.CommitTurn(w.ctx, storage.CommitTurnRequest{
 		ExecutionID:     w.exec.ID,
+		CommitID:        rand.Text(),
 		LeaseToken:      w.exec.LeaseToken,
 		ExpectedVersion: w.version,
 		NewStatus:       storage.StatusRunning,
@@ -132,8 +144,11 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 	}
 
 	priorAttempts := 0
-	for w.cursor < len(w.journal) && w.journal[w.cursor].Type == storage.EventStepRetryScheduled {
-		ev := w.journal[w.cursor]
+	for {
+		ev, found := w.recordedEvent()
+		if !found || ev.Type != storage.EventStepRetryScheduled {
+			break
+		}
 		if ev.StepKey != stepKey {
 			w.abortMismatch(ev, storage.EventStepCompleted, stepKey, "")
 		}
@@ -141,8 +156,7 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 		w.cursor++
 	}
 
-	if w.cursor < len(w.journal) {
-		ev := w.journal[w.cursor]
+	if ev, found := w.recordedEvent(); found {
 		switch ev.Type {
 		case storage.EventStepCompleted:
 			if ev.StepKey != stepKey {
@@ -234,16 +248,14 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 func (w *WorkflowContext) Sleep(d time.Duration) {
 	key := fmt.Sprintf("sleep:%s", d)
 
-	if w.cursor < len(w.journal) {
-		ev := w.journal[w.cursor]
+	if ev, found := w.recordedEvent(); found {
 		if ev.Type != storage.EventSleepScheduled {
 			w.abortMismatch(ev, storage.EventSleepScheduled, key, "")
 		}
 		wakeupAt := *ev.WakeupAt
 		w.cursor++
 
-		if w.cursor < len(w.journal) {
-			nextEv := w.journal[w.cursor]
+		if nextEv, found := w.recordedEvent(); found {
 			if nextEv.Type != storage.EventSleepCompleted {
 				w.abortMismatch(nextEv, storage.EventSleepCompleted, ev.StepKey, "")
 			}
@@ -320,16 +332,14 @@ func (w *WorkflowContext) WaitForEvent(signalName string, timeout time.Duration)
 		}})
 	}
 
-	if w.cursor < len(w.journal) {
-		ev := w.journal[w.cursor]
+	if ev, found := w.recordedEvent(); found {
 		if ev.Type != storage.EventWaitSignal || ev.StepKey != signalName {
 			w.abortMismatch(ev, storage.EventWaitSignal, signalName, "")
 		}
 		deadline := ev.WakeupAt
 		w.cursor++
 
-		if w.cursor < len(w.journal) {
-			nextEv := w.journal[w.cursor]
+		if nextEv, found := w.recordedEvent(); found {
 			switch nextEv.Type {
 			case storage.EventSignalReceived:
 				if nextEv.StepKey != signalName {
@@ -452,8 +462,7 @@ func (w *WorkflowContext) Version(changeID string, minSupported, maxSupported in
 		}})
 	}
 
-	if w.cursor < len(w.journal) {
-		ev := w.journal[w.cursor]
+	if ev, found := w.recordedEvent(); found {
 		if ev.Type != storage.EventVersionMarker || ev.StepKey != changeID {
 			w.abortMismatch(ev, storage.EventVersionMarker, changeID, "")
 		}

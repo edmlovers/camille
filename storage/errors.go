@@ -1,6 +1,9 @@
 package storage
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 var (
 	ErrNotFound = errors.New("storage: not found")
@@ -9,5 +12,9 @@ var (
 
 	ErrExecutionCanceled = errors.New("storage: execution canceled")
 
-	ErrInvalidTransition = errors.New("storage: invalid state transition")
+	ErrExecutionFinished = errors.New("storage: execution already finished")
+
+	ErrPermanent = errors.New("storage: request can never be accepted")
+
+	ErrInvalidTransition = fmt.Errorf("%w: invalid state transition", ErrPermanent)
 )

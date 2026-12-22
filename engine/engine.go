@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -207,6 +208,7 @@ func (e *Engine) executeTurn(parentCtx context.Context, exec storage.Execution) 
 		errMsg := fmt.Sprintf("%s: %q", ErrWorkflowNotRegistered.Error(), exec.WorkflowName)
 		_, _ = e.proto.CommitTurn(parentCtx, storage.CommitTurnRequest{
 			ExecutionID:     exec.ID,
+			CommitID:        rand.Text(),
 			LeaseToken:      exec.LeaseToken,
 			ExpectedVersion: exec.Version,
 			NewStatus:       storage.StatusFailed,
@@ -286,6 +288,7 @@ func (e *Engine) executeTurn(parentCtx context.Context, exec storage.Execution) 
 
 	commit := func(req storage.CommitTurnRequest) (storage.CommitTurnResult, error) {
 		req.ExecutionID = exec.ID
+		req.CommitID = rand.Text()
 		req.LeaseToken = exec.LeaseToken
 		req.ExpectedVersion = wctx.version
 		return e.proto.CommitTurn(parentCtx, req)

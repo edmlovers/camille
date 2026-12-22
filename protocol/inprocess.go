@@ -47,7 +47,7 @@ func generateID() string {
 
 func (t *InProcessTransport) StartExecution(ctx context.Context, req StartExecutionRequest) (storage.Execution, bool, error) {
 	id := req.ID
-	if id == "" {
+	if id == "" && req.IdempotencyKey == "" {
 		id = generateID()
 	}
 	queue := req.Queue

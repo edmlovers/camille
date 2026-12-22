@@ -1,0 +1,95 @@
+package storagetest
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/edmlovers/camille/storage"
+)
+
+func runIdentityCases(t *testing.T, newStore Factory, baseTime time.Time) {
+	t.Helper()
+	ctx := context.Background()
+
+	t.Run("DerivedIdentityIsStable", func(t *testing.T) {
+		store := newStore(t, NewManualClock(baseTime))
+		for _, tc := range []struct{ queue, key, wantID string }{
+			{"", "order-42", "idem-531ae1e4a7a37ea1ed08e1c483cb2e8db397aeaf50b7cc7ae871ee61ccbae919"},
+			{"orders", "idem-1", "idem-913306fa9f99fc354628717ec6faf355ccf7f58ddb3ad65dbbdd5562d88942be"},
+		} {
+			stored := createExecution(t, store, storage.Execution{Queue: tc.queue, IdempotencyKey: tc.key})
+			if stored.ID != tc.wantID || stored.IdempotencyKey != tc.key {
+				t.Fatalf("expected ID %s for (%q, %q), got %s with key %q", tc.wantID, tc.queue, tc.key, stored.ID, stored.IdempotencyKey)
+			}
+		}
+		_, created, err := store.CreateExecution(ctx, storage.Execution{WorkflowName: testWorkflow, Queue: storage.DefaultQueue, IdempotencyKey: "order-42"})
+		if err != nil || created {
+			t.Fatalf("expected the empty queue and the default queue to share keys, got created=%v err=%v", created, err)
+		}
+	})
+
+	t.Run("DerivedIdentityIsUnambiguous", func(t *testing.T) {
+		store := newStore(t, NewManualClock(baseTime))
+		for _, pair := range [][2]string{{"ab", "c"}, {"a", "bc"}, {"a:b", "c"}, {"a", "b:c"}, {"a/b", "c"}, {"a", "b/c"}, {"1", "11"}, {"11", "1"}} {
+			createExecution(t, store, storage.Execution{Queue: pair[0], IdempotencyKey: pair[1]})
+		}
+	})
+
+	t.Run("RejectAmbiguousOrMissingIdentity", func(t *testing.T) {
+		store := newStore(t, NewManualClock(baseTime))
+		for _, exec := range []storage.Execution{
+			{ID: "exec", IdempotencyKey: "key", WorkflowName: testWorkflow},
+			{WorkflowName: testWorkflow},
+		} {
+			if _, created, err := store.CreateExecution(ctx, exec); created || !errors.Is(err, storage.ErrPermanent) {
+				t.Fatalf("expected ErrPermanent for ID=%q key=%q, got created=%v err=%v", exec.ID, exec.IdempotencyKey, created, err)
+			}
+		}
+		if all, err := store.ListExecutions(ctx, storage.ListExecutionsFilter{}); err != nil || len(all) != 0 {
+			t.Fatalf("expected nothing stored, got %d err=%v", len(all), err)
+		}
+	})
+
+	t.Run("ConcurrentCreateSameKeyCreatesOne", func(t *testing.T) {
+		store := newStore(t, NewManualClock(baseTime))
+		const callers = 16
+		var createdCount atomic.Int32
+		var wg sync.WaitGroup
+		ids := make([]string, callers)
+		start := make(chan struct{})
+		for i := range callers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				exec, created, err := store.CreateExecution(ctx, storage.Execution{WorkflowName: testWorkflow, IdempotencyKey: "same"})
+				if err != nil {
+					t.Errorf("CreateExecution: %v", err)
+					return
+				}
+				if created {
+					createdCount.Add(1)
+				}
+				ids[i] = exec.ID
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		if createdCount.Load() != 1 {
+			t.Fatalf("expected exactly 1 creation, got %d", createdCount.Load())
+		}
+		for _, id := range ids {
+			if id != ids[0] {
+				t.Fatalf("expected every caller to get %s, got %s", ids[0], id)
+			}
+		}
+		if all, err := store.ListExecutions(ctx, storage.ListExecutionsFilter{}); err != nil || len(all) != 1 {
+			t.Fatalf("expected 1 execution, got %d err=%v", len(all), err)
+		}
+	})
+}

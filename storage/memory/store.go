@@ -11,19 +11,13 @@ import (
 	"github.com/edmlovers/camille/storage"
 )
 
-type idempotencyKey struct {
-	queue string
-	key   string
-}
-
 type Store struct {
-	mu          sync.Mutex
-	clock       storage.Clock
-	executions  map[string]*storage.Execution
-	idempotency map[idempotencyKey]string
-	journals    map[string][]storage.JournalEvent
-	signals     map[string][]storage.Signal
-	signalIDs   map[string]map[string]struct{}
+	mu         sync.Mutex
+	clock      storage.Clock
+	executions map[string]*storage.Execution
+	journals   map[string][]storage.JournalEvent
+	signals    map[string][]storage.Signal
+	signalIDs  map[string]map[string]struct{}
 }
 
 func New(clock storage.Clock) *Store {
@@ -31,12 +25,11 @@ func New(clock storage.Clock) *Store {
 		clock = storage.RealClock{}
 	}
 	return &Store{
-		clock:       clock,
-		executions:  make(map[string]*storage.Execution),
-		idempotency: make(map[idempotencyKey]string),
-		journals:    make(map[string][]storage.JournalEvent),
-		signals:     make(map[string][]storage.Signal),
-		signalIDs:   make(map[string]map[string]struct{}),
+		clock:      clock,
+		executions: make(map[string]*storage.Execution),
+		journals:   make(map[string][]storage.JournalEvent),
+		signals:    make(map[string][]storage.Signal),
+		signalIDs:  make(map[string]map[string]struct{}),
 	}
 }
 
@@ -83,21 +76,14 @@ func (s *Store) CreateExecution(ctx context.Context, exec storage.Execution) (st
 	if err := ctx.Err(); err != nil {
 		return storage.Execution{}, false, err
 	}
-	if exec.ID == "" {
-		return storage.Execution{}, false, fmt.Errorf("%w: execution ID is required", storage.ErrInvalidTransition)
+	exec, err := exec.WithResolvedIdentity()
+	if err != nil {
+		return storage.Execution{}, false, err
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if exec.Queue == "" {
-		exec.Queue = storage.DefaultQueue
-	}
-	if exec.IdempotencyKey != "" {
-		if existingID, ok := s.idempotency[idempotencyKey{queue: exec.Queue, key: exec.IdempotencyKey}]; ok {
-			return cloneExecution(s.executions[existingID]), false, nil
-		}
-	}
 	if existing, ok := s.executions[exec.ID]; ok {
 		return cloneExecution(existing), false, nil
 	}
@@ -120,9 +106,6 @@ func (s *Store) CreateExecution(ctx context.Context, exec storage.Execution) (st
 
 	stored := exec
 	s.executions[exec.ID] = &stored
-	if exec.IdempotencyKey != "" {
-		s.idempotency[idempotencyKey{queue: exec.Queue, key: exec.IdempotencyKey}] = exec.ID
-	}
 	return cloneExecution(&stored), true, nil
 }
 
@@ -272,8 +255,24 @@ func (s *Store) RenewLease(ctx context.Context, execID string, leaseToken int64,
 	return nil
 }
 
+func resendResult(exec *storage.Execution, req storage.CommitTurnRequest) (storage.CommitTurnResult, error) {
+	result := storage.CommitTurnResult{NewVersion: req.ExpectedVersion + 1}
+	if req.KeepLease {
+		if exec.Status != storage.StatusRunning || exec.LeaseToken != req.LeaseToken {
+			return storage.CommitTurnResult{}, storage.ErrStaleLease
+		}
+		result.LeaseExpiresAt = cloneTimePtr(exec.LeaseExpiresAt)
+		return result, nil
+	}
+	result.WokenBySignal = req.WaitingSignal != "" && exec.Status == storage.StatusPending
+	return result, nil
+}
+
 func (s *Store) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (storage.CommitTurnResult, error) {
 	if err := ctx.Err(); err != nil {
+		return storage.CommitTurnResult{}, err
+	}
+	if err := req.Validate(); err != nil {
 		return storage.CommitTurnResult{}, err
 	}
 
@@ -283,6 +282,9 @@ func (s *Store) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (
 	exec, ok := s.executions[req.ExecutionID]
 	if !ok {
 		return storage.CommitTurnResult{}, storage.ErrNotFound
+	}
+	if exec.LastCommitID == req.CommitID {
+		return resendResult(exec, req)
 	}
 	if exec.Status != storage.StatusRunning || exec.LeaseToken != req.LeaseToken || exec.Version != req.ExpectedVersion {
 		return storage.CommitTurnResult{}, storage.ErrStaleLease
@@ -343,12 +345,23 @@ func (s *Store) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (
 		}
 	}
 
-	if exec.CancelRequested && newStatus != storage.StatusCompleted && newStatus != storage.StatusFailed {
-		if newStatus == storage.StatusCanceled || !req.KeepLease {
-			newStatus = storage.StatusCanceled
-			wakeupAt = nil
-			waitingSignal = ""
+	if len(req.Events) > 0 {
+		exec.Attempt = 0
+	}
+
+	failure := req.Error
+	if exec.CancelRequested && !req.KeepLease && !newStatus.IsTerminal() {
+		newStatus = storage.StatusCanceled
+	} else if req.CountAttempt {
+		exec.Attempt++
+		if attemptsExhausted(exec) {
+			newStatus = storage.StatusFailed
+			failure = fmt.Sprintf("max execution attempts (%d) exceeded: %s", exec.MaxAttempts, req.Error)
 		}
+	}
+	if newStatus.IsTerminal() {
+		wakeupAt = nil
+		waitingSignal = ""
 	}
 
 	exec.Status = newStatus
@@ -357,12 +370,13 @@ func (s *Store) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (
 	if req.Output != nil {
 		exec.Output = cloneBytes(req.Output)
 	}
-	if req.Error != "" {
-		exec.Error = req.Error
+	if failure != "" && newStatus.IsTerminal() {
+		exec.Error = failure
 	}
+	exec.LastCommitID = req.CommitID
 
 	var leaseExpires *time.Time
-	if req.KeepLease && newStatus == storage.StatusRunning {
+	if req.KeepLease {
 		exp := now.Add(req.LeaseTTL)
 		exec.LeaseExpiresAt = &exp
 		leaseExpires = cloneTimePtr(&exp)
@@ -396,15 +410,13 @@ func (s *Store) DeliverSignal(ctx context.Context, execID string, sig storage.Si
 	if !ok {
 		return storage.ErrNotFound
 	}
-	if exec.Status.IsTerminal() {
+	if _, accepted := s.signalIDs[execID][sig.ID]; accepted {
 		return nil
 	}
-
-	if seen, ok := s.signalIDs[execID]; ok {
-		if _, dup := seen[sig.ID]; dup {
-			return nil
-		}
-	} else {
+	if exec.Status.IsTerminal() {
+		return storage.ErrExecutionFinished
+	}
+	if s.signalIDs[execID] == nil {
 		s.signalIDs[execID] = make(map[string]struct{})
 	}
 
@@ -495,6 +507,12 @@ func (s *Store) RetryExecution(ctx context.Context, execID string) error {
 	}
 
 	now := s.clock.Now()
+	s.journals[execID] = append(s.journals[execID], storage.JournalEvent{
+		ExecutionID: execID,
+		Seq:         int64(len(s.journals[execID])) + 1,
+		Type:        storage.EventRetryMarker,
+		CreatedAt:   now,
+	})
 	exec.Status = storage.StatusPending
 	exec.Error = ""
 	exec.CancelRequested = false

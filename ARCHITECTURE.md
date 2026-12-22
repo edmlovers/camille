@@ -109,15 +109,28 @@ Core entities:
 - **`Signal`**: External event inbox keyed by `ID` (idempotent) with `ExecutionID`, `Name`, `Payload`, `ConsumedSeq`.
 
 Core methods:
-- `CreateExecution(ctx, exec) (created bool, err error)`
+- `CreateExecution(ctx, exec) (stored Execution, created bool, err error)`: create-if-absent on the execution ID
 - `ClaimExecutions(ctx, workerID, queue, workflowNames, leaseTTL, limit) ([]ClaimedExecution, error)`: ready executions of registered workflows only
 - `RecoverExpired(ctx, queue, limit) (recovered int, err error)`: expired leases only
 - `RenewLease(ctx, execID, leaseToken, leaseTTL) error`
 - `CommitTurn(ctx, req CommitTurnRequest) (CommitTurnResult, error)`: idempotent per `CommitID`
 - `DeliverSignal(ctx, execID, signal) error`
+- `ListUnconsumedSignals(ctx, execID, name) ([]Signal, error)`
 - `CancelExecution(ctx, execID) error`
+- `RetryExecution(ctx, execID) error`: appends a retry marker to the journal
 - `GetExecution(ctx, execID) (Execution, error)`
 - `LoadJournal(ctx, execID) ([]JournalEvent, error)`
+- `ListExecutions(ctx, filter) ([]Execution, error)`
+
+Contract rules every backend must follow:
+
+- **Reads**: `GetExecution`, `LoadJournal`, and `ListUnconsumedSignals` are strongly consistent. Only discovery (`ClaimExecutions`, `RecoverExpired`, `ListExecutions`) may work from stale candidates, and each claim or recovery is still a conditional write.
+- **Identity**: a caller supplies either an execution ID or an idempotency key, never both. Backends call `Execution.WithResolvedIdentity`, which rejects invalid combinations and derives the ID as a SHA-256 over the length-prefixed queue followed by the key.
+- **Commit validation**: backends call `CommitTurnRequest.Validate` first. A `CommitID` is required, `KeepLease` is set exactly when the new status is `running`, and `CountAttempt` is allowed only on a release to `pending` without journal events.
+- **Commit resend**: only the last applied `CommitID` is recognized, before any lease or version check. Resending a commit that kept the lease returns `ErrStaleLease` unless the execution is still `running` under the same `LeaseToken`. Resending one that released the lease succeeds.
+- **Attempt**: a commit with journal events resets it to 0. `RecoverExpired` and a release with `CountAttempt` increment it and fail the execution at `MaxAttempts`. A requested cancellation takes precedence.
+- **Version**: `RenewLease`, and `CancelExecution` on a running execution, never change it. An expired lease that nobody has recovered can still be renewed and committed.
+- **Errors**: `ErrPermanent` (which `ErrInvalidTransition` wraps) means the same request can never be accepted; backends wrap it for their own limits. `ErrStaleLease`, `ErrExecutionCanceled`, `ErrExecutionFinished`, and `ErrNotFound` are definite answers. Any other error may pass and is worth retrying.
 
 ---
 

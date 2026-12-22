@@ -45,7 +45,6 @@ func Run(t *testing.T, newStore Factory) {
 		store := newStore(t, clock)
 
 		exec1, created, err := store.CreateExecution(ctx, storage.Execution{
-			ID:             "exec-1",
 			WorkflowName:   "order",
 			Queue:          "orders",
 			IdempotencyKey: "idem-1",
@@ -62,7 +61,6 @@ func Run(t *testing.T, newStore Factory) {
 		}
 
 		execDup, created, err := store.CreateExecution(ctx, storage.Execution{
-			ID:             "exec-2",
 			WorkflowName:   "order",
 			Queue:          "orders",
 			IdempotencyKey: "idem-1",
@@ -74,18 +72,26 @@ func Run(t *testing.T, newStore Factory) {
 		if created {
 			t.Fatalf("expected created=false on duplicate idempotency key")
 		}
-		if execDup.ID != "exec-1" {
-			t.Fatalf("expected existing ID exec-1, got %s", execDup.ID)
+		if execDup.ID != exec1.ID || string(execDup.Input) != `{"id":1}` {
+			t.Fatalf("expected existing execution %s, got %s with input %s", exec1.ID, execDup.ID, execDup.Input)
 		}
 
 		execOtherQ, created, err := store.CreateExecution(ctx, storage.Execution{
-			ID:             "exec-3",
 			WorkflowName:   "order",
 			Queue:          "billing",
 			IdempotencyKey: "idem-1",
 		})
-		if err != nil || !created || execOtherQ.ID != "exec-3" {
+		if err != nil || !created || execOtherQ.ID == exec1.ID {
 			t.Fatalf("expected new execution on different queue, got id=%s created=%v err=%v", execOtherQ.ID, created, err)
+		}
+
+		byID, created, err := store.CreateExecution(ctx, storage.Execution{ID: "exec-1", WorkflowName: "order"})
+		if err != nil || !created || byID.ID != "exec-1" {
+			t.Fatalf("expected explicit ID exec-1, got id=%s created=%v err=%v", byID.ID, created, err)
+		}
+		again, created, err := store.CreateExecution(ctx, storage.Execution{ID: "exec-1", WorkflowName: "order"})
+		if err != nil || created || again.ID != "exec-1" {
+			t.Fatalf("expected existing exec-1, got id=%s created=%v err=%v", again.ID, created, err)
 		}
 	})
 
@@ -173,6 +179,7 @@ func Run(t *testing.T, newStore Factory) {
 			t.Fatalf("expected ErrStaleLease on zombie RenewLease, got %v", err)
 		}
 		_, err = store.CommitTurn(ctx, storage.CommitTurnRequest{
+			CommitID:        "suite-commit-1",
 			ExecutionID:     "exec-fence",
 			LeaseToken:      tok1,
 			ExpectedVersion: ver1,
@@ -183,6 +190,7 @@ func Run(t *testing.T, newStore Factory) {
 		}
 
 		_, err = store.CommitTurn(ctx, storage.CommitTurnRequest{
+			CommitID:        "suite-commit-2",
 			ExecutionID:     "exec-fence",
 			LeaseToken:      tok2,
 			ExpectedVersion: ver2,
@@ -204,6 +212,7 @@ func Run(t *testing.T, newStore Factory) {
 		ex := claimed[0].Execution
 
 		res1, err := store.CommitTurn(ctx, storage.CommitTurnRequest{
+			CommitID:        "suite-commit-3",
 			ExecutionID:     ex.ID,
 			LeaseToken:      ex.LeaseToken,
 			ExpectedVersion: ex.Version,
@@ -222,6 +231,7 @@ func Run(t *testing.T, newStore Factory) {
 		}
 
 		_, err = store.CommitTurn(ctx, storage.CommitTurnRequest{
+			CommitID:        "suite-commit-4",
 			ExecutionID:     ex.ID,
 			LeaseToken:      ex.LeaseToken,
 			ExpectedVersion: ex.Version,
@@ -232,6 +242,7 @@ func Run(t *testing.T, newStore Factory) {
 		}
 
 		_, err = store.CommitTurn(ctx, storage.CommitTurnRequest{
+			CommitID:        "suite-commit-5",
 			ExecutionID:     ex.ID,
 			LeaseToken:      ex.LeaseToken,
 			ExpectedVersion: res1.NewVersion,
@@ -292,6 +303,7 @@ func Run(t *testing.T, newStore Factory) {
 		c1, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, []string{"wf"}, 10*time.Second, 1)
 		wakeup := clock.Now().Add(10 * time.Minute)
 		_, err := store.CommitTurn(ctx, storage.CommitTurnRequest{
+			CommitID:        "suite-commit-6",
 			ExecutionID:     "exec-sleep",
 			LeaseToken:      c1[0].Execution.LeaseToken,
 			ExpectedVersion: c1[0].Execution.Version,
@@ -335,6 +347,7 @@ func Run(t *testing.T, newStore Factory) {
 		}
 
 		res, err := store.CommitTurn(ctx, storage.CommitTurnRequest{
+			CommitID:        "suite-commit-7",
 			ExecutionID:     "exec-sig",
 			LeaseToken:      c1[0].Execution.LeaseToken,
 			ExpectedVersion: c1[0].Execution.Version,
@@ -360,6 +373,7 @@ func Run(t *testing.T, newStore Factory) {
 		}
 
 		_, err = store.CommitTurn(ctx, storage.CommitTurnRequest{
+			CommitID:        "suite-commit-8",
 			ExecutionID:     "exec-sig",
 			LeaseToken:      c2[0].Execution.LeaseToken,
 			ExpectedVersion: c2[0].Execution.Version,
@@ -397,6 +411,7 @@ func Run(t *testing.T, newStore Factory) {
 		}
 
 		_, err := store.CommitTurn(ctx, storage.CommitTurnRequest{
+			CommitID:        "suite-commit-9",
 			ExecutionID:     "exec-cancel",
 			LeaseToken:      c1[0].Execution.LeaseToken,
 			ExpectedVersion: c1[0].Execution.Version,
@@ -444,6 +459,7 @@ func Run(t *testing.T, newStore Factory) {
 				defer wg.Done()
 				<-start
 				_, _ = store.CommitTurn(ctx, storage.CommitTurnRequest{
+					CommitID:        "suite-commit-10",
 					ExecutionID:     id,
 					LeaseToken:      ex.LeaseToken,
 					ExpectedVersion: ex.Version,
@@ -465,4 +481,7 @@ func Run(t *testing.T, newStore Factory) {
 	})
 
 	runRecoveryCases(t, newStore, baseTime)
+	runCommitCases(t, newStore, baseTime)
+	runIdentityCases(t, newStore, baseTime)
+	runLifecycleCases(t, newStore, baseTime)
 }
