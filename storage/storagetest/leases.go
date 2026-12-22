@@ -70,6 +70,9 @@ func runLeaseCases(t *testing.T, newStore Factory, baseTime time.Time) {
 			}
 			release := releaseRequest(held, "release")
 			release.NewStatus = tc.requested
+			if tc.requested == storage.StatusWaiting {
+				release.WaitingSignal = "go"
+			}
 			mustCommit(t, store, release)
 			if got := getExecution(t, store, id); got.Status != tc.want {
 				t.Fatalf("release to %s: expected %s, got %s", tc.requested, tc.want, got.Status)
