@@ -94,7 +94,7 @@ A lost lease or a cancellation cancels the active step's context, but never a pe
    - Completed `Step` / `Sleep` / `WaitForEvent` entries return cached results from the journal.
    - If the code diverges from the journal, the runner logs a `DeterminismError` with a human-readable diff (`expected` vs `actual` at `seq`) and releases the execution with backoff (`MismatchBackoff`, by default 30 s doubling up to 10 min, 7.5 min in total for 5 attempts). It fails only after `MaxAttempts` without progress (ADR-0008). Returning before a recorded event is reached is also a mismatch.
 3. When the workflow reaches a new `Step`, the step executes in-turn while the Heartbeater renews the lease via `RenewLease` (at `leaseTTL / 3`).
-4. At each checkpoint (step completed/failed, sleep scheduled, waiting for signal, or workflow completed/failed), the Checkpointer commits atomically via `CommitTurn` with `(ExecutionID, LeaseToken, ExpectedVersion, CommitID)`. The Runner continues only after the store acknowledges it (ADR-0005). Error text is turned into valid UTF-8 without NUL bytes before it is recorded, and the workflow sees that same text live and on replay.
+4. At each checkpoint (at-most-once step started, step completed/failed/outcome unknown, sleep scheduled, waiting for signal, or workflow completed/failed), the Checkpointer commits atomically via `CommitTurn` with `(ExecutionID, LeaseToken, ExpectedVersion, CommitID)`. The Runner continues only after the store acknowledges it (ADR-0005). Error text is turned into valid UTF-8 without NUL bytes before it is recorded, and the workflow sees that same text live and on replay.
 5. The turn ends when the execution parks, reaches a terminal state, or loses its lease. While parked on `Sleep` or `WaitForEvent` it holds no worker, and any instance may pick it up again.
 
 ### Execution State Machine
@@ -150,7 +150,8 @@ Contract rules every backend must follow:
 | **Commit applied but response lost** | The retry carries the same `CommitID`, and the store reports success. |
 | **Claim applied but response lost** | Each worker run claims under a unique `LeaseOwner`. After a claim with an unknown outcome, the Poller looks up the running executions it owns and runs them before claiming more, so no `Attempt` is spent. A claim that takes effect only after that lookup is recovered through lease expiry. |
 | **Storage node lost** | The backend fails over without losing acknowledged commits; PostgreSQL requires synchronous replication. |
-| **Crash with step outcome unknown** | The step re-runs, unless it is at-most-once, in which case it returns an "outcome unknown" error (ADR-0007). |
+| **Crash with step outcome unknown** | The step re-runs, unless it is at-most-once. In that case the next worker records the outcome as unknown and the step returns an `OutcomeUnknownError` (ADR-0007). |
+| **Lease lost between an at-most-once start and the step** | The stalled worker can still run the step after another worker has recorded its outcome as unknown. The step runs once at most, but the workflow may already have acted on the unknown outcome (ADR-0007). |
 | **Start or signal during an outage** | Up to 6 tries within 10 s, or until the caller's context ends, then an error to the caller, who can resend safely with the same idempotency key, execution ID, or signal ID. A generated ID is fixed before the first try. |
 | **Signal to a finished execution** | `ErrExecutionFinished`, unless that signal ID was already accepted. |
 | **Lost signal wakeup** | `DeliverSignal` locks the execution row (`FOR UPDATE` in Postgres) before inserting the signal and waking `waiting` executions, serializing with `CommitTurn`. |
@@ -158,7 +159,7 @@ Contract rules every backend must follow:
 | **Old and new code running side by side** | Workers claim only registered workflows, and a journal mismatch releases the execution for another worker (ADR-0008). |
 | **Operator retries a failed execution** | The failed step at the end of the journal re-runs with a fresh retry budget. Completed steps, and failures the workflow already handled, are replayed. |
 | **Poison pill / Crash loop** | `Attempt` increments on each lease expiry or journal mismatch and returns to 0 when a journal event is committed. Reaching `MaxAttempts` without progress transitions to `failed` with full error details. |
-| **Graceful shutdown** | On `SIGTERM`, stop Poller and Recoverer, let Runners finish their current step and release their executions, let the Checkpointer finish, then stop the Heartbeater. After `ShutdownGracePeriod` (20 s), cancel running steps, discard errors caused by that cancellation, and release the executions to `pending` without counting an `Attempt`. After a further `ShutdownCancelTimeout` (5 s) the worker stops regardless: a step that ignores cancellation, or a commit that storage still has not accepted, is left to lease expiry. |
+| **Graceful shutdown** | On `SIGTERM`, stop Poller and Recoverer, let Runners finish their current step and release their executions, let the Checkpointer finish, then stop the Heartbeater. After `ShutdownGracePeriod` (20 s), cancel running steps, discard errors caused by that cancellation (an at-most-once step records its outcome as unknown instead), and release the executions to `pending` without counting an `Attempt`. After a further `ShutdownCancelTimeout` (5 s) the worker stops regardless: a step that ignores cancellation, or a commit that storage still has not accepted, is left to lease expiry. |
 
 ---
 
@@ -169,7 +170,7 @@ Contract rules every backend must follow:
    - Each fault returns a handle: `Wait`/`WaitFor` block until calls have been rejected, dropped, or paused, and `Release` ends the fault and lets held calls continue. Calls already past a check are not recalled.
    - Per call, the order is: outage, holds and delays, outage again, scripted failure, chaos failure, inner call, dropped response. An outage uses up neither scripted faults nor chaos draws.
    - Seeded chaos is reproducible per `(method, ExecutionID)`: the nth such call admitted outside an outage gets the same fault for the same seed, however calls to different executions interleave. Calls without an `ExecutionID` (`ClaimExecutions`, `RecoverExpired`, `ListExecutions`) share one sequence per method. Which concurrent caller makes the nth call, how many calls are made, and the overall order are not reproducible, and tests must use fixed execution IDs or idempotency keys.
-3. **`durabletest/chaostest` Scenarios**: End-to-end worker scenarios (outages, dropped responses, partitions, clock skew, mixed versions, shutdown, seeded chaos) that run against any backend. They read real time, which `testing/synctest` makes instant for `memory`.
+3. **`durabletest/chaostest` Scenarios**: End-to-end worker scenarios (outages, dropped responses, partitions, clock skew, mixed versions, shutdown, seeded chaos) that run against any backend. `RunAtMostOnce`, also part of `Run`, counts the real side effects of at-most-once steps under the same faults. They read real time, which `testing/synctest` makes instant for `memory`.
 4. **`durabletest` Virtual Clock**: Allows testing hours-long sleeps and timeouts in milliseconds.
 
 ---
@@ -197,7 +198,7 @@ Contract rules every backend must follow:
 
 - **Typed SDK & Explicit Step Keys**: Workflows are defined via typed handles (`WorkflowDef[In, Out]`) for end-to-end type-safe registration and invocation. `Step` requires an explicit `stepKey` for clear determinism diffs.
 - **Suspend & Abort Control Flow**: `Sleep`, `WaitForEvent`, and `DeterminismError` unwind the workflow function using an internal sentinel `panic`/`recover`; business errors from `Step` are returned as normal Go `error` values.
-- **Checkpoint-per-Step with Retained Lease**: Each completed `Step` commits immediately via `CommitTurn` (persisting the journal event and bumping `Version`) while keeping the active lease so subsequent steps run without re-polling. At-most-once steps also record their start.
+- **Checkpoint-per-Step with Retained Lease**: Each completed `Step` commits immediately via `CommitTurn` (persisting the journal event and bumping `Version`) while keeping the active lease so subsequent steps run without re-polling. At-most-once steps (`WithAtMostOnce`) first commit their start, and run only after the store acknowledges it.
 - **Step-Level Retry with Durable Backoff**: Each `Step` supports its own `RetryPolicy` and `NonRetryableError`. Failed retryable attempts are persisted and the execution parks as `pending` with `wakeup_at = now + backoff` (releasing the worker slot and working instantaneously with virtual clocks). `Execution.MaxAttempts` bounds consecutive crashes without progress.
 - **Buffered Signal Inbox**: `WaitForEvent` consumes signals FIFO per `(ExecutionID, Name)` even if delivered before the workflow parks, marking `ConsumedSeq` on consumption, with optional timeout returning `ErrTimeout`.
 - **`Version` Primitive**: Temporal-style `Version(ctx, changeID, minSupported, maxSupported) int` recorded in the journal and validated against `[minSupported, maxSupported]` on replay.

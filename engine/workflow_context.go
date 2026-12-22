@@ -140,8 +140,11 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 		}})
 	}
 
-	priorAttempts := 0
+	priorAttempts, startedAttempt, started := 0, 0, false
 	for {
+		if opts.AtMostOnce {
+			startedAttempt, started = w.replayStepStart(stepKey)
+		}
 		ev, found := w.recordedEvent()
 		if !found || ev.Type != storage.EventStepRetryScheduled {
 			break
@@ -169,6 +172,20 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 			w.cursor++
 			return nil, &StepError{StepKey: stepKey, Message: ev.Error}
 
+		case storage.EventStepOutcomeUnknown:
+			if ev.StepKey != stepKey {
+				w.abortMismatch(ev, storage.EventStepOutcomeUnknown, stepKey, "")
+			}
+			w.cursor++
+			return nil, &OutcomeUnknownError{StepKey: stepKey, Attempt: ev.Attempt, Reason: ev.Error}
+
+		case storage.EventStepStarted:
+			detail := ""
+			if ev.StepKey == stepKey {
+				detail = detailStepNotAtMostOnce
+			}
+			w.abortMismatch(ev, storage.EventStepCompleted, stepKey, detail)
+
 		default:
 			w.abortMismatch(ev, storage.EventStepCompleted, stepKey, "")
 		}
@@ -178,12 +195,23 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 		panic(suspendReplayDone{})
 	}
 
+	if started {
+		return nil, w.recordOutcomeUnknown(stepKey, startedAttempt, reasonNoOutcomeRecorded)
+	}
+
 	w.stopIfInterrupted()
 	if w.turn.isDraining() {
 		panic(interrupted{cause: errShutdown})
 	}
 
 	attempt := priorAttempts + 1
+	if opts.AtMostOnce {
+		w.recordStepStart(stepKey, attempt)
+		if interruptionOf(w.ctx) != nil {
+			return nil, w.recordOutcomeUnknown(stepKey, attempt, reasonShutdownAtStart)
+		}
+		fn = w.containPanic(stepKey, fn)
+	}
 	stepCtx := w.ctx
 	var cancelStep context.CancelFunc
 	if opts.Timeout > 0 {
@@ -197,8 +225,12 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 	w.hooks.OnStepEnd(stepCtx, w.exec.ID, stepKey, attempt, w.clock.Now().Sub(start), err)
 
 	interruption := interruptionOf(stepCtx)
-	if interruption != nil && (err != nil || !errors.Is(interruption, errShutdown) && !errors.Is(interruption, storage.ErrExecutionCanceled)) {
+	leaseLost := interruption != nil && !errors.Is(interruption, errShutdown) && !errors.Is(interruption, storage.ErrExecutionCanceled)
+	if leaseLost || interruption != nil && err != nil && !opts.AtMostOnce {
 		panic(interrupted{cause: interruption})
+	}
+	if opts.AtMostOnce && err != nil && leavesOutcomeUnknown(stepCtx, err) {
+		return nil, w.recordOutcomeUnknown(stepKey, attempt, err.Error())
 	}
 
 	if err == nil {

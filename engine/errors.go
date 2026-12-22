@@ -11,6 +11,8 @@ var (
 	ErrTimeout = errors.New("camille: timeout")
 
 	ErrWorkflowNotRegistered = errors.New("camille: workflow not registered")
+
+	ErrOutcomeUnknown = errors.New("camille: step outcome unknown")
 )
 
 type NonRetryableError struct {
@@ -50,6 +52,20 @@ type StepError struct {
 
 func (e *StepError) Error() string {
 	return e.Message
+}
+
+type OutcomeUnknownError struct {
+	StepKey string
+	Attempt int
+	Reason  string
+}
+
+func (e *OutcomeUnknownError) Error() string {
+	return fmt.Sprintf("camille: the outcome of at-most-once step %q (attempt %d) is unknown: %s", e.StepKey, e.Attempt, e.Reason)
+}
+
+func (e *OutcomeUnknownError) Unwrap() error {
+	return ErrOutcomeUnknown
 }
 
 type DeterminismError struct {

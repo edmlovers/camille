@@ -10,14 +10,16 @@ import (
 )
 
 type (
-	RetryPolicy      = engine.RetryPolicy
-	DeterminismError = engine.DeterminismError
-	StepError        = engine.StepError
+	RetryPolicy         = engine.RetryPolicy
+	DeterminismError    = engine.DeterminismError
+	StepError           = engine.StepError
+	OutcomeUnknownError = engine.OutcomeUnknownError
 )
 
 var (
-	ErrTimeout      = engine.ErrTimeout
-	ErrNotCompleted = errors.New("camille: execution has not completed yet")
+	ErrTimeout        = engine.ErrTimeout
+	ErrOutcomeUnknown = engine.ErrOutcomeUnknown
+	ErrNotCompleted   = errors.New("camille: execution has not completed yet")
 )
 
 func NonRetryable(err error) error {

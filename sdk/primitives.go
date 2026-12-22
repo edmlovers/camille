@@ -22,6 +22,12 @@ func WithStepTimeout(d time.Duration) StepOption {
 	}
 }
 
+func WithAtMostOnce() StepOption {
+	return func(o *engine.StepOptions) {
+		o.AtMostOnce = true
+	}
+}
+
 func Step[T any](ctx *Context, stepKey string, fn func(context.Context) (T, error), opts ...StepOption) (T, error) {
 	var zero T
 	cfg := engine.StepOptions{

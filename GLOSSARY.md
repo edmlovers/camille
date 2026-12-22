@@ -25,7 +25,7 @@ The count of consecutive unproductive claims of an **Execution**, ended by **Lea
 _Avoid_: Retry count, step attempt
 
 **At-Most-Once Step**:
-A step that is never run again once started, even when its outcome is unknown.
+A step that records its start before it runs and runs again only if it returned a known error, never when its outcome is unknown.
 _Avoid_: Exactly-once step, non-retryable step
 
 **Lease**:
