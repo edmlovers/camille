@@ -148,6 +148,7 @@ Contract rules every backend must follow:
 | **Storage recovers and every lease looks expired** | After startup or a gap longer than `leaseTTL / 3` without a successful storage call, a Recoverer waits one `leaseTTL`, so live workers renew first. |
 | **Write can never succeed** (e.g. oversized payload) | The store returns a permanent error, and the execution transitions to `failed` with it instead of retrying forever. If the store also rejects the error text, a fixed text is recorded; if it rejects that too, the worker lets go and lease expiry decides. |
 | **Commit applied but response lost** | The retry carries the same `CommitID`, and the store reports success. |
+| **Claim applied but response lost** | Each worker run claims under a unique `LeaseOwner`. After a claim with an unknown outcome, the Poller looks up the running executions it owns and runs them before claiming more, so no `Attempt` is spent. A claim that takes effect only after that lookup is recovered through lease expiry. |
 | **Storage node lost** | The backend fails over without losing acknowledged commits; PostgreSQL requires synchronous replication. |
 | **Crash with step outcome unknown** | The step re-runs, unless it is at-most-once, in which case it returns an "outcome unknown" error (ADR-0007). |
 | **Start or signal during an outage** | Up to 6 tries within 10 s, or until the caller's context ends, then an error to the caller, who can resend safely with the same idempotency key, execution ID, or signal ID. A generated ID is fixed before the first try. |

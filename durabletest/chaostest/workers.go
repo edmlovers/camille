@@ -69,6 +69,57 @@ func crashedWorkerIsRecoveredDespiteErrors(w *world) {
 	}
 }
 
+func droppedClaimResponsesCostNoAttempt(w *world) {
+	active := w.blockingStep()
+	activeWF := sdk.NewWorkflow("active", func(ctx *sdk.Context, _ struct{}) (string, error) {
+		return sdk.Step(ctx, "work", active.run)
+	})
+	var calls atomic.Int32
+	wf := w.oneStep("orphaned", &calls)
+	worker := w.worker("only")
+	sdk.Register(worker.engine, activeWF)
+	sdk.Register(worker.engine, wf)
+	worker.start()
+	startAs(w, activeWF, "active-1", struct{}{})
+	w.awaitClosed("the active step to start", active.started)
+
+	began := time.Now()
+	const rounds = 6
+	for round := range rounds {
+		drop := worker.faults.DropResponse(storagetest.Target{Method: storagetest.MethodClaimExecutions})
+		id := fmt.Sprint("orphaned-", round)
+		startAs(w, wf, id, struct{}{}, sdk.WithMaxAttempts(1))
+		w.awaitStatus(id, storage.StatusCompleted)
+		drop.Release()
+	}
+	if elapsed := time.Since(began); elapsed > w.ttl {
+		w.t.Fatalf("orphaned claims waited %s for their leases to expire", elapsed)
+	}
+	active.release()
+	if exec := w.awaitStatus("active-1", storage.StatusCompleted); exec.LeaseToken != 1 || active.calls.Load() != 1 || calls.Load() != rounds {
+		w.t.Fatalf("expected each step once under its first lease, got token %d, %d active and %d orphaned calls", exec.LeaseToken, active.calls.Load(), calls.Load())
+	}
+}
+
+func droppedClaimDuringShutdownIsReleased(w *world) {
+	var calls atomic.Int32
+	wf := w.oneStep("orphaned", &calls)
+	worker := w.worker("leaving")
+	sdk.Register(worker.engine, wf)
+	startAs(w, wf, "leaving-1", struct{}{})
+	held := worker.faults.Hold(storagetest.Target{Method: storagetest.MethodClaimExecutions, Times: 1})
+	worker.faults.DropResponse(storagetest.Target{Method: storagetest.MethodClaimExecutions, Times: 1})
+	worker.start()
+	w.awaitInjected(held, storagetest.MethodClaimExecutions, "", 1)
+	worker.cancel()
+	held.Release()
+	w.awaitClosed("the worker to stop", worker.done)
+	w.expectHandedOver("leaving-1", 0)
+	if calls.Load() != 0 {
+		w.t.Fatal("a step started during shutdown")
+	}
+}
+
 type contestedStep struct {
 	blockingStep *blockingStep
 	calls        atomic.Int32
@@ -355,12 +406,13 @@ func seededChaos(t *testing.T, backend Backend, seed uint64) {
 		const executions = 12
 		for id := range executions {
 			execID := fmt.Sprint("chaotic-", id)
-			if _, err := sdk.Start(context.Background(), workers[0].client, wf, id, sdk.WithExecutionID(execID)); err != nil {
-				w.t.Fatalf("Start: %v", err)
-			}
-			if err := sdk.Signal(context.Background(), workers[1].client, execID, "bonus-"+execID, "bonus", 100); err != nil {
-				w.t.Fatalf("Signal: %v", err)
-			}
+			w.await("the start to be accepted", func() bool {
+				_, err := sdk.Start(context.Background(), workers[0].client, wf, id, sdk.WithExecutionID(execID))
+				return err == nil
+			})
+			w.await("the signal to be accepted", func() bool {
+				return sdk.Signal(context.Background(), workers[1].client, execID, "bonus-"+execID, "bonus", 100) == nil
+			})
 			if id == executions/2 {
 				workers[2].faults.StartOutage()
 			}

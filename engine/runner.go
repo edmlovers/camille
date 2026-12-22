@@ -9,6 +9,7 @@ import (
 type runner struct {
 	worker  *worker
 	slots   chan<- struct{}
+	held    *heldLeases
 	claimed <-chan storage.Execution
 }
 
@@ -18,7 +19,9 @@ func (r *runner) run() {
 	for exec := range r.claimed {
 		turns.Go(func() {
 			defer func() { r.slots <- struct{}{} }()
-			r.worker.beginTurn(exec).run()
+			if r.worker.beginTurn(exec).run() {
+				r.held.remove(exec.ID)
+			}
 		})
 	}
 }

@@ -18,6 +18,8 @@ func Run(t *testing.T, backend Backend) {
 	backend.run(t, "StepTimeoutIsAnOutcome", stepTimeoutIsAnOutcome)
 
 	backend.run(t, "LiveWorkerKeepsLeaseAfterOutage", liveWorkerKeepsLeaseAfterOutage)
+	backend.run(t, "DroppedClaimResponsesCostNoAttempt", droppedClaimResponsesCostNoAttempt)
+	backend.run(t, "DroppedClaimDuringShutdownIsReleased", droppedClaimDuringShutdownIsReleased)
 	backend.run(t, "CrashedWorkerIsRecoveredDespiteErrors", crashedWorkerIsRecoveredDespiteErrors)
 	backend.run(t, "PartitionedWorkerRecordsNothing", partitionedWorkerRecordsNothing)
 	backend.run(t, "SkewedClocksFenceSupersededWorker", skewedClocksFenceSupersededWorker)

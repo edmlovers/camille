@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
 	"sync"
 	"time"
 
@@ -76,9 +77,10 @@ func (e *Engine) Run(ctx context.Context) error {
 		slots <- struct{}{}
 	}
 	claimed := make(chan storage.Execution)
+	held := &heldLeases{tokens: make(map[string]int64)}
 	poller := &poller{
 		storage:      w.storage,
-		workerID:     e.cfg.WorkerID,
+		leaseOwner:   e.cfg.WorkerID + "-" + rand.Text(),
 		queue:        e.cfg.Queue,
 		leaseTTL:     e.cfg.LeaseTTL,
 		pollInterval: e.cfg.PollInterval,
@@ -86,10 +88,11 @@ func (e *Engine) Run(ctx context.Context) error {
 		logger:       e.cfg.Logger,
 		wake:         e.wakeCh,
 		slots:        slots,
+		held:         held,
 		claimed:      claimed,
 	}
 	recoverer := &recoverer{storage: w.storage, queue: e.cfg.Queue, logger: e.cfg.Logger, wake: e.Notify}
-	runner := &runner{worker: w, slots: slots, claimed: claimed}
+	runner := &runner{worker: w, slots: slots, held: held, claimed: claimed}
 
 	var components sync.WaitGroup
 	components.Go(func() { recoverer.run(w.accepting) })
@@ -125,7 +128,7 @@ func (e *Engine) ProcessOnce(ctx context.Context, limit int) (int, error) {
 		defer close(settled)
 		for _, t := range turns {
 			var running sync.WaitGroup
-			running.Go(t.run)
+			running.Go(func() { t.run() })
 			running.Wait()
 		}
 	}()

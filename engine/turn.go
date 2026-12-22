@@ -254,7 +254,7 @@ func (t *turn) settle(end ending) (storage.ExecutionStatus, error) {
 	return t.exec.Status, end.err
 }
 
-func (t *turn) run() {
+func (t *turn) run() (letGo bool) {
 	defer t.finish()
 	hooks, clock := t.worker.cfg.Hooks, t.worker.cfg.Clock
 	hookCtx := context.WithoutCancel(t.ctx)
@@ -262,6 +262,7 @@ func (t *turn) run() {
 	hooks.OnTurnStart(hookCtx, t.exec)
 	status, err := t.settle(t.play())
 	hooks.OnTurnEnd(hookCtx, t.exec, status, clock.Now().Sub(start), err)
+	return status != storage.StatusRunning || errors.Is(err, storage.ErrStaleLease)
 }
 
 func (w *worker) beginTurn(exec storage.Execution) *turn {
