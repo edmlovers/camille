@@ -484,4 +484,6 @@ func Run(t *testing.T, newStore Factory) {
 	runCommitCases(t, newStore, baseTime)
 	runIdentityCases(t, newStore, baseTime)
 	runLifecycleCases(t, newStore, baseTime)
+	runSignalCases(t, newStore, baseTime)
+	runLeaseCases(t, newStore, baseTime)
 }
