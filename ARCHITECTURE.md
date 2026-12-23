@@ -131,6 +131,21 @@ if errors.As(err, &unconfirmed) {
 }
 ```
 
+### Rules for Workflow Code
+
+**The engine ends a turn by unwinding the workflow function with a panic**: when it parks, schedules a retry, loses its lease, is canceled or shut down, finds a mismatch, or fails in a way that the workflow cannot catch (a lost step result, a limit, a panic inside a step). The first such outcome is final for the turn:
+
+- `Step`, `Sleep`, `WaitForEvent`, and `Version` then do nothing except raise it again. A deferred `Step` therefore does not run while the workflow is only parked or handed over; it runs once the workflow function really ends.
+- Recovering the panic, returning a value, or panicking again changes nothing. Do not use `recover` to detect a park.
+- Deferred plain Go code does run at the end of every turn. Put every side effect inside a `Step`.
+
+A deferred `Step` is ordinary workflow code when the function returns a value, returns an error, or panics in its own code: it runs, is recorded, and is replayed. It does **not** run after a cancellation, a lost step result, a limit, or a panic inside a step, so `defer` is not a guaranteed compensation for those.
+
+**Call primitives one at a time, from the goroutine that runs the workflow function.** Goroutines started inside a step are fine as long as they do not call primitives. Misuse has no effect on the journal and runs no step:
+
+- A call from any other goroutine is refused, logged, and ends that goroutine with `runtime.Goexit` (its deferred calls still run). A step already in progress is still recorded; then the execution is released as a mismatch. After the workflow has ended, the call is only refused. Signal completion of such a goroutine with `defer`, otherwise code that waits for it hangs.
+- A call from inside a step function panics there. An ordinary step then fails the execution at once, and an at-most-once step records an unknown outcome.
+
 ### Execution State Machine
 - `pending`: Ready to run immediately (or at `wakeup_at` for retry backoff).
 - `running`: Actively leased by a worker until `lease_expires_at`.
@@ -236,7 +251,7 @@ Contract rules every backend must follow:
 ## 8. Settled v0.1.0 Design Decisions
 
 - **Typed SDK & Explicit Step Keys**: Workflows are defined via typed handles (`WorkflowDef[In, Out]`) for end-to-end type-safe registration and invocation. `Step` requires an explicit `stepKey` for clear determinism diffs.
-- **Suspend & Abort Control Flow**: `Sleep`, `WaitForEvent`, and `DeterminismError` unwind the workflow function using an internal sentinel `panic`/`recover`; business errors from `Step` are returned as normal Go `error` values.
+- **Suspend & Abort Control Flow**: `Sleep`, `WaitForEvent`, and `DeterminismError` unwind the workflow function using an internal sentinel `panic`/`recover`, and the first one decides the turn whatever user code does afterwards (see "Rules for Workflow Code"); business errors from `Step` are returned as normal Go `error` values.
 - **Checkpoint-per-Step with Retained Lease**: Each completed `Step` commits immediately via `CommitTurn` (persisting the journal event and bumping `Version`) while keeping the active lease so subsequent steps run without re-polling. At-most-once steps (`WithAtMostOnce`) first commit their start, and run only after the store acknowledges it.
 - **Step-Level Retry with Durable Backoff**: Each `Step` supports its own `RetryPolicy` and `NonRetryableError`. Failed retryable attempts are persisted and the execution parks as `pending` with `wakeup_at = now + backoff` (releasing the worker slot and working instantaneously with virtual clocks). `Execution.MaxAttempts` bounds consecutive crashes without progress.
 - **Buffered Signal Inbox**: `WaitForEvent` consumes signals FIFO per `(ExecutionID, Name)` even if delivered before the workflow parks, marking `ConsumedSeq` on consumption, with optional timeout returning `ErrTimeout`.

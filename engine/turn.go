@@ -220,7 +220,7 @@ func (t *turn) endingForPanic(wctx *WorkflowContext, recovered any) ending {
 	return failedEnding(failure)
 }
 
-func (t *turn) play() (end ending) {
+func (t *turn) play() ending {
 	if cause := interruptionOf(t.ctx); cause != nil {
 		return endingFor(cause)
 	}
@@ -250,13 +250,10 @@ func (t *turn) play() (end ending) {
 		hooks:   cfg.Hooks,
 		limits:  cfg.Limits,
 	}
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			end = t.endingForPanic(wctx, recovered)
-		}
-	}()
-
-	output, err := workflow(wctx, t.exec.Input)
+	output, err, unwound := wctx.runWorkflow(workflow, t.exec.Input)
+	if unwound != nil {
+		return t.endingForPanic(wctx, unwound)
+	}
 	cause := interruptionOf(t.ctx)
 	if cause != nil && (err != nil || !errors.Is(cause, errShutdown)) {
 		return endingFor(cause)

@@ -41,6 +41,7 @@ type WorkflowContext struct {
 	hooks      Hooks
 	limits     Limits
 	replayOnly bool
+	guard      *primitiveGuard
 }
 
 func (w *WorkflowContext) Context() context.Context {
@@ -149,6 +150,10 @@ func (w *WorkflowContext) mismatchBeforeJournalEnd(failure error) error {
 }
 
 func (w *WorkflowContext) DecodeInput(input []byte, target any) {
+	w.perform("decoding the input", func() { w.decodeInput(input, target) })
+}
+
+func (w *WorkflowContext) decodeInput(input []byte, target any) {
 	if len(input) == 0 {
 		return
 	}
@@ -161,6 +166,10 @@ func (w *WorkflowContext) DecodeInput(input []byte, target any) {
 }
 
 func (w *WorkflowContext) DecodeStepResult(payload []byte, target any) {
+	w.perform("decoding a step result", func() { w.decodeStepResult(payload, target) })
+}
+
+func (w *WorkflowContext) decodeStepResult(payload []byte, target any) {
 	if len(payload) == 0 {
 		return
 	}
@@ -190,6 +199,10 @@ func (w *WorkflowContext) abortMismatch(ev storage.JournalEvent, actualType stor
 }
 
 func (w *WorkflowContext) Sleep(d time.Duration) {
+	w.perform("Sleep", func() { w.sleep(d) })
+}
+
+func (w *WorkflowContext) sleep(d time.Duration) {
 	key := fmt.Sprintf("sleep:%s", d)
 
 	if ev, found := w.recordedEvent(); found {
@@ -238,7 +251,12 @@ func (w *WorkflowContext) Sleep(d time.Duration) {
 	})
 }
 
-func (w *WorkflowContext) WaitForEvent(signalName string, timeout time.Duration) ([]byte, error) {
+func (w *WorkflowContext) WaitForEvent(signalName string, timeout time.Duration) (payload []byte, err error) {
+	w.perform(fmt.Sprintf("WaitForEvent %q", signalName), func() { payload, err = w.waitForEvent(signalName, timeout) })
+	return payload, err
+}
+
+func (w *WorkflowContext) waitForEvent(signalName string, timeout time.Duration) ([]byte, error) {
 	if signalName == "" {
 		panic(abortDeterminism{err: &DeterminismError{
 			ExecutionID: w.exec.ID,
@@ -323,7 +341,12 @@ func (w *WorkflowContext) WaitForEvent(signalName string, timeout time.Duration)
 	})
 }
 
-func (w *WorkflowContext) Version(changeID string, minSupported, maxSupported int) int {
+func (w *WorkflowContext) Version(changeID string, minSupported, maxSupported int) (version int) {
+	w.perform(fmt.Sprintf("Version %q", changeID), func() { version = w.version(changeID, minSupported, maxSupported) })
+	return version
+}
+
+func (w *WorkflowContext) version(changeID string, minSupported, maxSupported int) int {
 	if changeID == "" || minSupported > maxSupported {
 		panic(abortDeterminism{err: &DeterminismError{
 			ExecutionID: w.exec.ID,

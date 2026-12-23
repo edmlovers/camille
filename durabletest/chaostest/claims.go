@@ -101,3 +101,40 @@ func supersededTurnKeepsNewerClaimOfItsWorker(w *world) {
 		w.t.Fatalf("expected one run per claim, got %d and token %d", runs.Load(), exec.LeaseToken)
 	}
 }
+
+func deferredStepWaitsForTheWorkflowToEnd(w *world) {
+	charge := w.blockingStep()
+	var releases atomic.Int32
+	wf := sdk.NewWorkflow("deferring", func(ctx *sdk.Context, _ struct{}) (string, error) {
+		defer func() {
+			_, _ = sdk.Step(ctx, "release", func(context.Context) (int32, error) { return releases.Add(1), nil })
+		}()
+		if _, err := sdk.WaitForEvent[string](ctx, "approval"); err != nil {
+			return "", err
+		}
+		return sdk.Step(ctx, "charge", charge.run)
+	})
+	leaving := w.worker("leaving", func(cfg *engine.Config) { cfg.ShutdownGracePeriod = w.ttl / 10 })
+	sdk.Register(leaving.engine, wf)
+	leaving.start()
+	startAs(w, wf, "deferring-1", struct{}{})
+	w.awaitStatus("deferring-1", storage.StatusWaiting)
+	if err := sdk.Signal(context.Background(), w.client(), "deferring-1", "sig-1", "approval", "alice"); err != nil {
+		w.t.Fatalf("Signal: %v", err)
+	}
+	w.awaitClosed("the charge to start", charge.started)
+	leaving.shutdown()
+	if exec := w.execution("deferring-1"); exec.Status != storage.StatusPending || releases.Load() != 0 {
+		w.t.Fatalf("expected a release without cleanup, got %s after %d cleanups", exec.Status, releases.Load())
+	}
+
+	charge.release()
+	successor := w.worker("successor")
+	sdk.Register(successor.engine, wf)
+	successor.start()
+	w.awaitStatus("deferring-1", storage.StatusCompleted)
+	w.expectJournal("deferring-1", storage.EventWaitSignal, storage.EventSignalReceived, storage.EventStepCompleted, storage.EventStepCompleted)
+	if releases.Load() != 1 {
+		w.t.Fatalf("the cleanup ran %d times", releases.Load())
+	}
+}

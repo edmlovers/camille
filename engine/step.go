@@ -28,7 +28,12 @@ func (w *WorkflowContext) newStepEvent(kind storage.EventType, stepKey string, a
 	return ev
 }
 
-func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]byte, error), opts StepOptions) ([]byte, error) {
+func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]byte, error), opts StepOptions) (payload []byte, err error) {
+	w.perform(fmt.Sprintf("Step %q", stepKey), func() { payload, err = w.runStep(stepKey, fn, opts) })
+	return payload, err
+}
+
+func (w *WorkflowContext) runStep(stepKey string, fn func(context.Context) ([]byte, error), opts StepOptions) ([]byte, error) {
 	if stepKey == "" {
 		panic(abortDeterminism{err: &DeterminismError{
 			ExecutionID: w.exec.ID,
