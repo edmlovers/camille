@@ -405,6 +405,31 @@ func TestUnknownOutcomeIsRepeatedOnlyWithConfirmation(t *testing.T) {
 	}
 }
 
+func TestConfirmedRepeatOfAStartWithoutOutcomeGetsTheFullRetryPolicy(t *testing.T) {
+	h := durabletest.New(t)
+	var attempts []int
+	h.Engine = engine.NewEmbedded(h.Store, engine.Config{Clock: h.Clock, Hooks: attemptRecorder{attempts: &attempts}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	wf := payOnce(func(context.Context) (string, error) {
+		if len(attempts) == 2 {
+			runtime.Goexit()
+		}
+		return "", errors.New("busy")
+	}, sdk.WithRetry(sdk.RetryPolicy{MaxAttempts: 3, InitialInterval: time.Second}))
+	durabletest.Register(h, wf)
+	handle := durabletest.Start(h, wf, struct{}{}, sdk.WithMaxAttempts(1))
+	h.Drain()
+	h.Advance(time.Second)
+	h.Advance(crashRecovery)
+	expectEvents(t, h, handle.ID, storage.EventStepStarted, storage.EventStepRetryScheduled, storage.EventStepStarted)
+	mustRetry(t, h, handle.ID, sdk.WithConfirmedRepeat(3))
+	h.Advance(time.Minute)
+	h.Advance(time.Minute)
+	if want := []int{1, 2, 1, 2, 3}; !reflect.DeepEqual(attempts, want) {
+		t.Fatalf("expected attempts %v, got %v", want, attempts)
+	}
+	expectSameReplay(t, h, wf, handle.ID)
+}
+
 func TestConfirmationSurvivesCancellationBeforeTheRepeat(t *testing.T) {
 	h := durabletest.New(t)
 	calls := 0
