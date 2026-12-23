@@ -34,4 +34,23 @@ func Run(t *testing.T, backend Backend) {
 	for _, seed := range []uint64{1, 2, 3, 5, 8, 13} {
 		seededChaos(t, backend, seed)
 	}
+
+	RunAtMostOnce(t, backend)
+}
+
+func RunAtMostOnce(t *testing.T, backend Backend) {
+	backend.run(t, "AtMostOnceWaitsForAcknowledgedStart", atMostOnceWaitsForAcknowledgedStart)
+	backend.run(t, "AtMostOnceNeverRunsWithoutStart", atMostOnceNeverRunsWithoutStart)
+	backend.run(t, "AtMostOnceSurvivesDroppedResponses", atMostOnceSurvivesDroppedResponses)
+	backend.run(t, "AtMostOnceKeepsOutcomeThroughOutage", atMostOnceKeepsOutcomeThroughOutage)
+	backend.run(t, "AtMostOnceIsUnknownAfterCrash", atMostOnceIsUnknownAfterCrash)
+	backend.run(t, "AtMostOnceIsUnknownWhenPartitioned", atMostOnceIsUnknownWhenPartitioned)
+	backend.run(t, "AtMostOnceMayRunLateButNeverTwice", atMostOnceMayRunLateButNeverTwice)
+	backend.run(t, "AtMostOnceIsUnknownAfterShutdown", atMostOnceIsUnknownAfterShutdown)
+	backend.run(t, "AtMostOnceDoesNotRunWhenShutdownInterruptsItsStart", atMostOnceDoesNotRunWhenShutdownInterruptsItsStart)
+	backend.run(t, "AtMostOnceIsNotRepeatedAfterCancelAndRetry", atMostOnceIsNotRepeatedAfterCancelAndRetry)
+
+	for _, seed := range []uint64{1, 2, 3, 5, 8, 13} {
+		atMostOnceSeededChaos(t, backend, seed)
+	}
 }

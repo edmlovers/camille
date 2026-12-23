@@ -46,4 +46,6 @@ func (p RetryPolicy) Backoff(attempt int) time.Duration {
 type StepOptions struct {
 	Retry   RetryPolicy
 	Timeout time.Duration
+
+	AtMostOnce bool
 }

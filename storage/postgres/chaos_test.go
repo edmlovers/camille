@@ -80,8 +80,12 @@ func expectConsistentDatabase(t *testing.T, pool *pgxpool.Pool) {
 			GROUP BY execution_id HAVING min(seq) <> 1 OR max(seq) <> count(*)`,
 		"step outcomes recorded more than once": `
 			SELECT execution_id || '/' || step_key FROM camille_journal_events
-			WHERE type IN ('step_completed', 'step_failed')
+			WHERE type IN ('step_completed', 'step_failed', 'step_outcome_unknown')
 			GROUP BY execution_id, step_key HAVING count(*) > 1`,
+		"at-most-once attempts started more than once": `
+			SELECT execution_id || '/' || step_key || '/' || attempt FROM camille_journal_events
+			WHERE type = 'step_started'
+			GROUP BY execution_id, step_key, attempt HAVING count(*) > 1`,
 		"received signals not backed by exactly one consumed signal": `
 			SELECT j.execution_id || '/' || j.seq FROM camille_journal_events j
 			WHERE j.type = 'signal_received' AND 1 <> (

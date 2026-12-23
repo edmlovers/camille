@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
+	"slices"
 	"time"
 
 	"github.com/edmlovers/camille/storage"
@@ -18,10 +18,6 @@ var (
 	errShutdown  = errors.New("camille: worker is shutting down")
 	errAbandoned = errors.New("camille: worker stopped before the execution was settled")
 )
-
-func recordableText(text string) string {
-	return strings.ReplaceAll(strings.ToValidUTF8(text, "\uFFFD"), "\x00", "\uFFFD")
-}
 
 func interruptionOf(ctx context.Context) error {
 	cause := context.Cause(ctx)
@@ -92,6 +88,7 @@ type turn struct {
 	exec     storage.Execution
 	version  int64
 	attempt  int
+	agedAt   time.Time
 	ctx      context.Context
 	finish   func()
 	draining <-chan struct{}
@@ -120,11 +117,39 @@ func (t *turn) commit(req storage.CommitTurnRequest) error {
 	t.version = result.NewVersion
 	if len(req.Events) > 0 {
 		t.attempt = 0
+		t.warnAboutJournal(req.Events)
 	}
+	t.warnAboutAge()
 	if result.WokenBySignal {
 		t.worker.wake()
 	}
 	return nil
+}
+
+func (t *turn) warnAboutJournal(added []storage.JournalEvent) {
+	limits := t.worker.cfg.Limits
+	before, after := added[0].Seq-1, added[len(added)-1].Seq
+	if limits.journalWarningLevel(after) > limits.journalWarningLevel(before) {
+		t.logger.Warn("camille: the execution's journal is approaching its limit, at which the execution fails", "events", after, "limit", limits.MaxJournalEvents)
+	}
+}
+
+func (t *turn) warnAboutAge() {
+	limits, now := t.worker.cfg.Limits, t.worker.cfg.Clock.Now()
+	age, agedBefore := now.Sub(t.exec.CreatedAt), t.agedAt.Sub(t.exec.CreatedAt)
+	if limits.durationWarningLevel(age) > limits.durationWarningLevel(agedBefore) {
+		t.logger.Warn("camille: the execution is older than its intended duration, it keeps running", "age", age, "limit", limits.WarnDuration, "created_at", t.exec.CreatedAt)
+	}
+	t.agedAt = now
+}
+
+func lastProgress(exec storage.Execution, journal []storage.JournalEvent) time.Time {
+	for _, ev := range slices.Backward(journal) {
+		if ev.Type != storage.EventRetryMarker {
+			return ev.CreatedAt
+		}
+	}
+	return exec.CreatedAt
 }
 
 func (t *turn) checkpoint(events []storage.JournalEvent, consume *storage.SignalConsumption) error {
@@ -187,6 +212,9 @@ func (t *turn) endingForPanic(recovered any) ending {
 	if cause := interruptionOf(t.ctx); cause != nil {
 		return endingFor(cause)
 	}
+	if exceeded, ok := recovered.(limitExceeded); ok {
+		return failedEnding(exceeded.err)
+	}
 	return failedEnding(fmt.Errorf("workflow panic: %v", recovered))
 }
 
@@ -205,6 +233,8 @@ func (t *turn) play() (end ending) {
 	if err != nil {
 		return endingFor(err)
 	}
+	t.agedAt = lastProgress(t.exec, journal)
+	t.warnAboutAge()
 
 	cfg := t.worker.cfg
 	wctx := &WorkflowContext{
@@ -216,6 +246,7 @@ func (t *turn) play() (end ending) {
 		codec:   cfg.Codec,
 		logger:  t.logger,
 		hooks:   cfg.Hooks,
+		limits:  cfg.Limits,
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
@@ -232,6 +263,9 @@ func (t *turn) play() (end ending) {
 		return t.mismatchEnding(mismatch)
 	}
 	if err != nil {
+		return failedEnding(err)
+	}
+	if err := cfg.Limits.CheckPayload(PayloadOutput, t.exec.WorkflowName, output); err != nil {
 		return failedEnding(err)
 	}
 	return completedEnding(output)
@@ -280,6 +314,7 @@ func (w *worker) beginTurn(exec storage.Execution) *turn {
 		exec:     exec,
 		version:  exec.Version,
 		attempt:  exec.Attempt,
+		agedAt:   exec.CreatedAt,
 		ctx:      turnCtx,
 		draining: w.accepting.Done(),
 		worker:   w,

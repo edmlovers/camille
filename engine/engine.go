@@ -23,6 +23,7 @@ type Config struct {
 	Codec          Codec
 	Logger         *slog.Logger
 	Hooks          Hooks
+	Limits         Limits
 
 	MismatchBackoff       RetryPolicy
 	ShutdownGracePeriod   time.Duration
@@ -58,6 +59,7 @@ func (c *Config) withDefaults() Config {
 	if out.Hooks == nil {
 		out.Hooks = NopHooks{}
 	}
+	out.Limits = out.Limits.WithDefaults()
 	if out.MismatchBackoff == (RetryPolicy{}) {
 		out.MismatchBackoff = RetryPolicy{InitialInterval: 30 * time.Second, MaxInterval: 10 * time.Minute}
 	}
@@ -111,6 +113,8 @@ func (e *Engine) Protocol() protocol.EngineProtocol { return e.proto }
 func (e *Engine) Clock() storage.Clock { return e.cfg.Clock }
 
 func (e *Engine) Codec() Codec { return e.cfg.Codec }
+
+func (e *Engine) Limits() Limits { return e.cfg.Limits }
 
 func (e *Engine) Queue() string { return e.cfg.Queue }
 

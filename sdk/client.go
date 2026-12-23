@@ -10,19 +10,31 @@ import (
 )
 
 type Client struct {
-	proto protocol.EngineProtocol
-	codec engine.Codec
+	proto  protocol.EngineProtocol
+	codec  engine.Codec
+	limits engine.Limits
 }
 
-func NewClient(proto protocol.EngineProtocol, codec engine.Codec) *Client {
+type ClientOption func(*Client)
+
+func WithMaxPayloadBytes(n int) ClientOption {
+	return func(c *Client) { c.limits.MaxPayloadBytes = n }
+}
+
+func NewClient(proto protocol.EngineProtocol, codec engine.Codec, opts ...ClientOption) *Client {
 	if codec == nil {
 		codec = engine.JSONCodec{}
 	}
-	return &Client{proto: proto, codec: codec}
+	client := &Client{proto: proto, codec: codec}
+	for _, opt := range opts {
+		opt(client)
+	}
+	client.limits = client.limits.WithDefaults()
+	return client
 }
 
 func NewClientFromEngine(eng *engine.Engine) *Client {
-	return NewClient(eng.Protocol(), eng.Codec())
+	return NewClient(eng.Protocol(), eng.Codec(), WithMaxPayloadBytes(eng.Limits().MaxPayloadBytes))
 }
 
 type StartOption func(*protocol.StartExecutionRequest)
@@ -89,6 +101,9 @@ func Start[In any, Out any](ctx context.Context, client *Client, wf WorkflowDef[
 	for _, opt := range opts {
 		opt(&req)
 	}
+	if err := client.limits.CheckPayload(engine.PayloadInput, wf.name, req.Input); err != nil {
+		return ExecutionHandle[Out]{}, err
+	}
 	exec, created, err := client.proto.StartExecution(ctx, req)
 	if err != nil {
 		return ExecutionHandle[Out]{}, err
@@ -104,6 +119,9 @@ func Signal[T any](ctx context.Context, client *Client, execID string, signalID 
 	raw, err := client.codec.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("camille: marshal signal %q payload: %w", name, err)
+	}
+	if err := client.limits.CheckPayload(engine.PayloadSignal, name, raw); err != nil {
+		return err
 	}
 	return client.proto.DeliverSignal(ctx, execID, storage.Signal{
 		ID:      signalID,

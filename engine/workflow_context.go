@@ -26,6 +26,7 @@ type (
 	interrupted       struct{ cause error }
 	suspendReplayDone struct{}
 	abortDeterminism  struct{ err *DeterminismError }
+	limitExceeded     struct{ err error }
 )
 
 type WorkflowContext struct {
@@ -38,6 +39,7 @@ type WorkflowContext struct {
 	codec      Codec
 	logger     *slog.Logger
 	hooks      Hooks
+	limits     Limits
 	replayOnly bool
 }
 
@@ -63,6 +65,12 @@ func (w *WorkflowContext) Logger() *slog.Logger {
 
 func (w *WorkflowContext) nextSeq() int64 {
 	return int64(len(w.journal)) + 1
+}
+
+func (w *WorkflowContext) requireJournalRoom(operation string, events int) {
+	if err := w.limits.checkJournal(operation, len(w.journal), events); err != nil {
+		panic(limitExceeded{err: err})
+	}
 }
 
 func (w *WorkflowContext) recordedEvent() (storage.JournalEvent, bool) {
@@ -140,8 +148,11 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 		}})
 	}
 
-	priorAttempts := 0
+	priorAttempts, startedAttempt, started := 0, 0, false
 	for {
+		if opts.AtMostOnce {
+			startedAttempt, started = w.replayStepStart(stepKey)
+		}
 		ev, found := w.recordedEvent()
 		if !found || ev.Type != storage.EventStepRetryScheduled {
 			break
@@ -167,7 +178,24 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 				w.abortMismatch(ev, storage.EventStepFailed, stepKey, "")
 			}
 			w.cursor++
+			if tooLarge := recordedOversizedResult(ev); tooLarge != nil {
+				panic(limitExceeded{err: tooLarge})
+			}
 			return nil, &StepError{StepKey: stepKey, Message: ev.Error}
+
+		case storage.EventStepOutcomeUnknown:
+			if ev.StepKey != stepKey {
+				w.abortMismatch(ev, storage.EventStepOutcomeUnknown, stepKey, "")
+			}
+			w.cursor++
+			return nil, &OutcomeUnknownError{StepKey: stepKey, Attempt: ev.Attempt, Reason: ev.Error}
+
+		case storage.EventStepStarted:
+			detail := ""
+			if ev.StepKey == stepKey {
+				detail = detailStepNotAtMostOnce
+			}
+			w.abortMismatch(ev, storage.EventStepCompleted, stepKey, detail)
 
 		default:
 			w.abortMismatch(ev, storage.EventStepCompleted, stepKey, "")
@@ -178,12 +206,25 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 		panic(suspendReplayDone{})
 	}
 
+	if started {
+		w.requireJournalRoom(fmt.Sprintf("the unknown outcome of step %q", stepKey), 1)
+		return nil, w.recordOutcomeUnknown(stepKey, startedAttempt, reasonNoOutcomeRecorded)
+	}
+
 	w.stopIfInterrupted()
 	if w.turn.isDraining() {
 		panic(interrupted{cause: errShutdown})
 	}
+	w.requireJournalRoom(fmt.Sprintf("step %q", stepKey), opts.eventsPerAttempt())
 
 	attempt := priorAttempts + 1
+	if opts.AtMostOnce {
+		w.recordStepStart(stepKey, attempt)
+		if interruptionOf(w.ctx) != nil {
+			return nil, w.recordOutcomeUnknown(stepKey, attempt, reasonShutdownAtStart)
+		}
+		fn = w.containPanic(stepKey, fn)
+	}
 	stepCtx := w.ctx
 	var cancelStep context.CancelFunc
 	if opts.Timeout > 0 {
@@ -194,11 +235,34 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 	start := w.clock.Now()
 	w.hooks.OnStepStart(stepCtx, w.exec.ID, stepKey, attempt)
 	payload, err := fn(stepCtx)
-	w.hooks.OnStepEnd(stepCtx, w.exec.ID, stepKey, attempt, w.clock.Now().Sub(start), err)
+	outcome := err
+	if err == nil {
+		outcome = w.limits.CheckPayload(PayloadStepResult, stepKey, payload)
+	}
+	w.hooks.OnStepEnd(stepCtx, w.exec.ID, stepKey, attempt, w.clock.Now().Sub(start), outcome)
 
 	interruption := interruptionOf(stepCtx)
-	if interruption != nil && (err != nil || !errors.Is(interruption, errShutdown) && !errors.Is(interruption, storage.ErrExecutionCanceled)) {
+	leaseLost := interruption != nil && !errors.Is(interruption, errShutdown) && !errors.Is(interruption, storage.ErrExecutionCanceled)
+	if leaseLost || interruption != nil && err != nil && !opts.AtMostOnce {
 		panic(interrupted{cause: interruption})
+	}
+	if opts.AtMostOnce && err != nil && leavesOutcomeUnknown(stepCtx, err) {
+		return nil, w.recordOutcomeUnknown(stepKey, attempt, err.Error())
+	}
+
+	var tooLarge *PayloadTooLargeError
+	if err == nil && errors.As(outcome, &tooLarge) {
+		w.checkpoint([]storage.JournalEvent{{
+			ExecutionID: w.exec.ID,
+			Seq:         w.nextSeq(),
+			Type:        storage.EventStepFailed,
+			StepKey:     stepKey,
+			Attempt:     attempt,
+			Error:       recordableText(tooLarge.Error()),
+			Payload:     encodeOversizedResult(tooLarge),
+			CreatedAt:   w.clock.Now(),
+		}}, nil)
+		panic(limitExceeded{err: tooLarge})
 	}
 
 	if err == nil {
@@ -270,6 +334,7 @@ func (w *WorkflowContext) Sleep(d time.Duration) {
 		if w.replayOnly {
 			panic(suspendReplayDone{})
 		}
+		w.requireJournalRoom(fmt.Sprintf("sleep %q", key), 1)
 
 		if !w.clock.Now().Before(wakeupAt) {
 			doneEv := storage.JournalEvent{
@@ -289,6 +354,7 @@ func (w *WorkflowContext) Sleep(d time.Duration) {
 	if w.replayOnly {
 		panic(suspendReplayDone{})
 	}
+	w.requireJournalRoom(fmt.Sprintf("sleep %q", key), 2)
 
 	now := w.clock.Now()
 	if d <= 0 {
@@ -365,6 +431,7 @@ func (w *WorkflowContext) WaitForEvent(signalName string, timeout time.Duration)
 		if w.replayOnly {
 			panic(suspendReplayDone{})
 		}
+		w.requireJournalRoom(fmt.Sprintf("wait for signal %q", signalName), 1)
 
 		sigs := w.unconsumedSignals(signalName)
 		if len(sigs) > 0 {
@@ -402,6 +469,7 @@ func (w *WorkflowContext) WaitForEvent(signalName string, timeout time.Duration)
 	if w.replayOnly {
 		panic(suspendReplayDone{})
 	}
+	w.requireJournalRoom(fmt.Sprintf("wait for signal %q", signalName), 2)
 
 	now := w.clock.Now()
 	var deadline *time.Time
@@ -478,6 +546,7 @@ func (w *WorkflowContext) Version(changeID string, minSupported, maxSupported in
 	if w.replayOnly {
 		panic(suspendReplayDone{})
 	}
+	w.requireJournalRoom(fmt.Sprintf("version %q", changeID), 1)
 
 	payload, _ := json.Marshal(maxSupported)
 	ev := storage.JournalEvent{

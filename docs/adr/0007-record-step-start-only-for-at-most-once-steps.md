@@ -3,3 +3,22 @@
 If a worker crashes after a step's side effect but before its **Checkpoint**, nobody can know whether the side effect happened. Steps therefore re-run by default. A step marked at-most-once writes a start record before it runs; if a replay finds a start without an outcome, the step is not run again and returns an "outcome unknown" error to the workflow.
 
 Recording the start of every step was rejected: it nearly doubles storage writes, and a start record alone does not stop an ordinary step from running twice.
+
+## What Counts as Unknown
+
+When the side effect may have happened, the outcome is recorded as unknown and the retry policy does not apply:
+
+- A start without an outcome, after a crash or a lost **Lease**.
+- Any error returned after the step's context ended, whether through its own timeout, cancellation of the **Execution**, or worker shutdown. The error may only say that the step stopped waiting. A step that still reports success is recorded as completed, or as failed when its result is over the payload limit: that outcome is known too.
+- An error that wraps `context.Canceled`, `context.DeadlineExceeded`, or `ErrOutcomeUnknown`. The first two usually mean that a call inside the step was cut short; the last lets the step declare the doubt itself, for example after a connection reset.
+- A panic, which can happen after the side effect.
+- A shutdown that interrupts the worker right after the start was recorded. The step did not run, but this is treated like any other start without an outcome.
+
+Every other returned error is a known outcome and follows the retry policy, with a new start record per attempt. The step's author must not return a plain error when the side effect may have happened.
+
+## Consequences
+
+- If a worker stalls or loses its **Lease** after its start was acknowledged but before the step runs, another worker can record the outcome as unknown first, and the stalled worker can then still run the step. It runs once at most, but "unknown" does not mean "finished": the side effect may still happen after the workflow has seen the error. Checking the **Lease** again would only make this window smaller. Before repeating the side effect under another step, a workflow should confirm with the external system, ideally with an idempotency key there.
+- The guarantee covers one step call. A workflow that handles the error by calling the step again runs it again.
+- Changing a step between ordinary and at-most-once is a journal mismatch wherever the step has recorded an event; guard the change with `Version`. An ordinary step that crashed or is still running has recorded nothing, so code that now marks it at-most-once cannot see that run and may repeat it.
+- An at-most-once step costs one extra write per attempt.
