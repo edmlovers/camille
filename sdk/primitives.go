@@ -22,6 +22,12 @@ func WithStepTimeout(d time.Duration) StepOption {
 	}
 }
 
+func WithAtMostOnce() StepOption {
+	return func(o *engine.StepOptions) {
+		o.AtMostOnce = true
+	}
+}
+
 func Step[T any](ctx *Context, stepKey string, fn func(context.Context) (T, error), opts ...StepOption) (T, error) {
 	var zero T
 	cfg := engine.StepOptions{
@@ -38,7 +44,7 @@ func Step[T any](ctx *Context, stepKey string, fn func(context.Context) (T, erro
 		}
 		data, merr := ctx.wctx.Codec().Marshal(val)
 		if merr != nil {
-			return nil, NonRetryable(fmt.Errorf("camille: marshal step %q output: %w", stepKey, merr))
+			return nil, engine.UnencodableResult(merr)
 		}
 		return data, nil
 	}, cfg)
@@ -47,11 +53,7 @@ func Step[T any](ctx *Context, stepKey string, fn func(context.Context) (T, erro
 	}
 
 	var out T
-	if len(raw) > 0 {
-		if err := ctx.wctx.Codec().Unmarshal(raw, &out); err != nil {
-			return zero, fmt.Errorf("camille: unmarshal step %q output: %w", stepKey, err)
-		}
-	}
+	ctx.wctx.DecodeStepResult(raw, &out)
 	return out, nil
 }
 
@@ -62,12 +64,12 @@ func Sleep(ctx *Context, d time.Duration) {
 type WaitOption func(*waitConfig)
 
 type waitConfig struct {
-	timeout time.Duration
+	timeout *time.Duration
 }
 
 func WithWaitTimeout(d time.Duration) WaitOption {
 	return func(c *waitConfig) {
-		c.timeout = d
+		c.timeout = &d
 	}
 }
 

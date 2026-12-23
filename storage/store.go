@@ -23,25 +23,35 @@ func (s ExecutionStatus) IsTerminal() bool {
 }
 
 type Execution struct {
-	ID              string
-	WorkflowName    string
-	Queue           string
-	IdempotencyKey  string
-	Status          ExecutionStatus
-	Version         int64
-	LeaseOwner      string
-	LeaseToken      int64
-	LeaseExpiresAt  *time.Time
-	WakeupAt        *time.Time
-	WaitingSignal   string
-	Attempt         int
-	MaxAttempts     int
-	CancelRequested bool
-	Input           []byte
-	Output          []byte
-	Error           string
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	ID               string
+	WorkflowName     string
+	Queue            string
+	IdempotencyKey   string
+	Status           ExecutionStatus
+	Version          int64
+	LeaseOwner       string
+	LeaseToken       int64
+	LeaseExpiresAt   *time.Time
+	WakeupAt         *time.Time
+	WaitingSignal    string
+	Attempt          int
+	MaxAttempts      int
+	CancelRequested  bool
+	LastCommitID     string
+	LastCommitStatus ExecutionStatus
+	Input            []byte
+	Output           []byte
+	Error            string
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+}
+
+func (e Execution) IsLeasedUnder(leaseToken int64) bool {
+	return e.Status == StatusRunning && e.LeaseToken == leaseToken
+}
+
+func (e Execution) attemptsExhausted() bool {
+	return e.MaxAttempts > 0 && e.Attempt >= e.MaxAttempts
 }
 
 type EventType string
@@ -50,12 +60,18 @@ const (
 	EventStepCompleted      EventType = "step_completed"
 	EventStepFailed         EventType = "step_failed"
 	EventStepRetryScheduled EventType = "step_retry_scheduled"
+	EventStepStarted        EventType = "step_started"
+	EventStepOutcomeUnknown EventType = "step_outcome_unknown"
+	EventStepResultLost     EventType = "step_result_lost"
+	EventStepMisused        EventType = "step_misused"
+	EventFailureHandled     EventType = "step_failure_handled"
 	EventSleepScheduled     EventType = "sleep_scheduled"
 	EventSleepCompleted     EventType = "sleep_completed"
 	EventWaitSignal         EventType = "wait_signal_scheduled"
 	EventSignalReceived     EventType = "signal_received"
 	EventSignalTimedOut     EventType = "signal_timed_out"
 	EventVersionMarker      EventType = "version_marker"
+	EventRetryMarker        EventType = "execution_retried"
 )
 
 type JournalEvent struct {
@@ -90,10 +106,12 @@ type SignalConsumption struct {
 
 type CommitTurnRequest struct {
 	ExecutionID     string
+	CommitID        string
 	LeaseToken      int64
 	ExpectedVersion int64
 	NewStatus       ExecutionStatus
 	KeepLease       bool
+	CountAttempt    bool
 	LeaseTTL        time.Duration
 	WakeupAt        *time.Time
 	WaitingSignal   string
@@ -105,9 +123,12 @@ type CommitTurnRequest struct {
 
 type CommitTurnResult struct {
 	NewVersion     int64
+	Status         ExecutionStatus
 	LeaseExpiresAt *time.Time
 
 	WokenBySignal bool
+
+	CancelRequested bool
 }
 
 type ListExecutionsFilter struct {
@@ -120,7 +141,9 @@ type ListExecutionsFilter struct {
 type Store interface {
 	CreateExecution(ctx context.Context, exec Execution) (stored Execution, created bool, err error)
 
-	ClaimExecutions(ctx context.Context, workerID string, queue string, leaseTTL time.Duration, limit int) ([]ClaimedExecution, error)
+	ClaimExecutions(ctx context.Context, leaseOwner string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]ClaimedExecution, error)
+
+	RecoverExpired(ctx context.Context, queue string, limit int) (recovered int, err error)
 
 	RenewLease(ctx context.Context, execID string, leaseToken int64, leaseTTL time.Duration) error
 
@@ -132,7 +155,7 @@ type Store interface {
 
 	CancelExecution(ctx context.Context, execID string) error
 
-	RetryExecution(ctx context.Context, execID string) error
+	RetryExecution(ctx context.Context, execID string, retry RetryRequest) error
 
 	GetExecution(ctx context.Context, execID string) (Execution, error)
 

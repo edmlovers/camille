@@ -34,6 +34,8 @@ func (t *InProcessTransport) wakeByExecID(ctx context.Context, execID string) {
 	if t.onWake == nil {
 		return
 	}
+	ctx, cancel := context.WithTimeout(ctx, wakeLookupTimeout)
+	defer cancel()
 	if exec, err := t.store.GetExecution(ctx, execID); err == nil {
 		t.wake(exec.Queue)
 	}
@@ -47,7 +49,8 @@ func generateID() string {
 
 func (t *InProcessTransport) StartExecution(ctx context.Context, req StartExecutionRequest) (storage.Execution, bool, error) {
 	id := req.ID
-	if id == "" {
+	generated := id == "" && req.IdempotencyKey == ""
+	if generated {
 		id = generateID()
 	}
 	queue := req.Queue
@@ -59,7 +62,7 @@ func (t *InProcessTransport) StartExecution(ctx context.Context, req StartExecut
 		maxAttempts = 5
 	}
 
-	exec, created, err := t.store.CreateExecution(ctx, storage.Execution{
+	requested := storage.Execution{
 		ID:             id,
 		WorkflowName:   req.WorkflowName,
 		Queue:          queue,
@@ -67,18 +70,33 @@ func (t *InProcessTransport) StartExecution(ctx context.Context, req StartExecut
 		Status:         storage.StatusPending,
 		MaxAttempts:    maxAttempts,
 		Input:          req.Input,
+	}
+	if _, err := requested.WithResolvedIdentity(); err != nil {
+		return storage.Execution{}, false, err
+	}
+	var exec storage.Execution
+	var created bool
+	err := retryBriefly(ctx, func(ctx context.Context) error {
+		var err error
+		exec, created, err = t.store.CreateExecution(ctx, requested)
+		return err
 	})
 	if err != nil {
 		return storage.Execution{}, false, err
 	}
-	if created {
+	created = created || generated
+	if created || exec.Status == storage.StatusPending {
 		t.wake(queue)
 	}
 	return exec, created, nil
 }
 
-func (t *InProcessTransport) ClaimExecutions(ctx context.Context, workerID string, queue string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error) {
-	return t.store.ClaimExecutions(ctx, workerID, queue, leaseTTL, limit)
+func (t *InProcessTransport) ClaimExecutions(ctx context.Context, leaseOwner string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error) {
+	return t.store.ClaimExecutions(ctx, leaseOwner, queue, workflowNames, leaseTTL, limit)
+}
+
+func (t *InProcessTransport) RecoverExpired(ctx context.Context, queue string, limit int) (int, error) {
+	return t.store.RecoverExpired(ctx, queue, limit)
 }
 
 func (t *InProcessTransport) RenewLease(ctx context.Context, execID string, leaseToken int64, leaseTTL time.Duration) error {
@@ -86,21 +104,20 @@ func (t *InProcessTransport) RenewLease(ctx context.Context, execID string, leas
 }
 
 func (t *InProcessTransport) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (storage.CommitTurnResult, error) {
-	res, err := t.store.CommitTurn(ctx, req)
-	if err != nil {
-		return storage.CommitTurnResult{}, err
-	}
-	if res.WokenBySignal {
-		t.wakeByExecID(ctx, req.ExecutionID)
-	}
-	return res, nil
+	return t.store.CommitTurn(ctx, req)
 }
 
 func (t *InProcessTransport) DeliverSignal(ctx context.Context, execID string, sig storage.Signal) error {
 	if sig.ID == "" {
 		sig.ID = generateID()
 	}
-	if err := t.store.DeliverSignal(ctx, execID, sig); err != nil {
+	if err := sig.Validate(execID); err != nil {
+		return err
+	}
+	err := retryBriefly(ctx, func(ctx context.Context) error {
+		return t.store.DeliverSignal(ctx, execID, sig)
+	})
+	if err != nil {
 		return err
 	}
 	t.wakeByExecID(ctx, execID)
@@ -115,8 +132,17 @@ func (t *InProcessTransport) CancelExecution(ctx context.Context, execID string)
 	return t.store.CancelExecution(ctx, execID)
 }
 
-func (t *InProcessTransport) RetryExecution(ctx context.Context, execID string) error {
-	if err := t.store.RetryExecution(ctx, execID); err != nil {
+func (t *InProcessTransport) RetryExecution(ctx context.Context, execID string, retry storage.RetryRequest) error {
+	if retry.ID == "" {
+		retry.ID = generateID()
+	}
+	if err := retry.Validate(execID); err != nil {
+		return err
+	}
+	err := retryBriefly(ctx, func(ctx context.Context) error {
+		return t.store.RetryExecution(ctx, execID, retry)
+	})
+	if err != nil {
 		return err
 	}
 	t.wakeByExecID(ctx, execID)

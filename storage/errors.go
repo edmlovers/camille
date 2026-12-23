@@ -1,6 +1,9 @@
 package storage
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 var (
 	ErrNotFound = errors.New("storage: not found")
@@ -9,5 +12,21 @@ var (
 
 	ErrExecutionCanceled = errors.New("storage: execution canceled")
 
-	ErrInvalidTransition = errors.New("storage: invalid state transition")
+	ErrExecutionFinished = errors.New("storage: execution already finished")
+
+	ErrPermanent = errors.New("storage: request can never be accepted")
+
+	ErrInvalidTransition = fmt.Errorf("%w: invalid state transition", ErrPermanent)
 )
+
+func IsTransient(err error) bool {
+	if err == nil {
+		return false
+	}
+	for _, definite := range []error{ErrPermanent, ErrNotFound, ErrStaleLease, ErrExecutionCanceled, ErrExecutionFinished} {
+		if errors.Is(err, definite) {
+			return false
+		}
+	}
+	return true
+}

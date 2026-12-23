@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -10,19 +11,13 @@ import (
 	"github.com/edmlovers/camille/storage"
 )
 
-type idempotencyKey struct {
-	queue string
-	key   string
-}
-
 type Store struct {
-	mu          sync.Mutex
-	clock       storage.Clock
-	executions  map[string]*storage.Execution
-	idempotency map[idempotencyKey]string
-	journals    map[string][]storage.JournalEvent
-	signals     map[string][]storage.Signal
-	signalIDs   map[string]map[string]struct{}
+	mu              *sync.Mutex
+	clock           storage.Clock
+	executions      map[string]*storage.Execution
+	journals        map[string][]storage.JournalEvent
+	signals         map[string][]storage.Signal
+	signalPositions map[string]map[string]int
 }
 
 func New(clock storage.Clock) *Store {
@@ -30,13 +25,19 @@ func New(clock storage.Clock) *Store {
 		clock = storage.RealClock{}
 	}
 	return &Store{
-		clock:       clock,
-		executions:  make(map[string]*storage.Execution),
-		idempotency: make(map[idempotencyKey]string),
-		journals:    make(map[string][]storage.JournalEvent),
-		signals:     make(map[string][]storage.Signal),
-		signalIDs:   make(map[string]map[string]struct{}),
+		mu:              new(sync.Mutex),
+		clock:           clock,
+		executions:      make(map[string]*storage.Execution),
+		journals:        make(map[string][]storage.JournalEvent),
+		signals:         make(map[string][]storage.Signal),
+		signalPositions: make(map[string]map[string]int),
 	}
+}
+
+func (s *Store) WithClock(clock storage.Clock) *Store {
+	shared := *s
+	shared.clock = clock
+	return &shared
 }
 
 func cloneTimePtr(t *time.Time) *time.Time {
@@ -82,22 +83,18 @@ func (s *Store) CreateExecution(ctx context.Context, exec storage.Execution) (st
 	if err := ctx.Err(); err != nil {
 		return storage.Execution{}, false, err
 	}
-	if exec.ID == "" {
-		return storage.Execution{}, false, fmt.Errorf("%w: execution ID is required", storage.ErrInvalidTransition)
+	exec, err := exec.WithResolvedIdentity()
+	if err != nil {
+		return storage.Execution{}, false, err
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if exec.Queue == "" {
-		exec.Queue = storage.DefaultQueue
-	}
-	if exec.IdempotencyKey != "" {
-		if existingID, ok := s.idempotency[idempotencyKey{queue: exec.Queue, key: exec.IdempotencyKey}]; ok {
-			return cloneExecution(s.executions[existingID]), false, nil
-		}
-	}
 	if existing, ok := s.executions[exec.ID]; ok {
+		if err := exec.RequireSameWorkflowAndQueue(*existing); err != nil {
+			return storage.Execution{}, false, err
+		}
 		return cloneExecution(existing), false, nil
 	}
 
@@ -119,20 +116,55 @@ func (s *Store) CreateExecution(ctx context.Context, exec storage.Execution) (st
 
 	stored := exec
 	s.executions[exec.ID] = &stored
-	if exec.IdempotencyKey != "" {
-		s.idempotency[idempotencyKey{queue: exec.Queue, key: exec.IdempotencyKey}] = exec.ID
-	}
 	return cloneExecution(&stored), true, nil
 }
 
-func (s *Store) ClaimExecutions(ctx context.Context, workerID string, queue string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error) {
+func (s *Store) oldestFirst(queue string) []*storage.Execution {
+	executions := make([]*storage.Execution, 0, len(s.executions))
+	for _, exec := range s.executions {
+		if exec.Queue == queue {
+			executions = append(executions, exec)
+		}
+	}
+	sort.Slice(executions, func(i, j int) bool {
+		if !executions[i].CreatedAt.Equal(executions[j].CreatedAt) {
+			return executions[i].CreatedAt.Before(executions[j].CreatedAt)
+		}
+		return executions[i].ID < executions[j].ID
+	})
+	return executions
+}
+
+func isReady(exec *storage.Execution, now time.Time) bool {
+	switch exec.Status {
+	case storage.StatusPending:
+		return exec.WakeupAt == nil || !exec.WakeupAt.After(now)
+	case storage.StatusWaiting:
+		return exec.WakeupAt != nil && !exec.WakeupAt.After(now)
+	default:
+		return false
+	}
+}
+
+func isLeaseExpired(exec *storage.Execution, now time.Time) bool {
+	return exec.Status == storage.StatusRunning && exec.LeaseExpiresAt != nil && !exec.LeaseExpiresAt.After(now)
+}
+
+func attemptsExhausted(exec *storage.Execution) bool {
+	return exec.MaxAttempts > 0 && exec.Attempt >= exec.MaxAttempts
+}
+
+func (s *Store) ClaimExecutions(ctx context.Context, leaseOwner string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := storage.ValidateClaim(leaseOwner, queue, workflowNames); err != nil {
 		return nil, err
 	}
 	if queue == "" {
 		queue = storage.DefaultQueue
 	}
-	if limit <= 0 {
+	if limit <= 0 || len(workflowNames) == 0 {
 		return nil, nil
 	}
 
@@ -140,81 +172,18 @@ func (s *Store) ClaimExecutions(ctx context.Context, workerID string, queue stri
 	defer s.mu.Unlock()
 
 	now := s.clock.Now()
-
-	candidates := make([]*storage.Execution, 0, len(s.executions))
-	for _, exec := range s.executions {
-		if exec.Queue != queue {
-			continue
-		}
-		candidates = append(candidates, exec)
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		if !candidates[i].CreatedAt.Equal(candidates[j].CreatedAt) {
-			return candidates[i].CreatedAt.Before(candidates[j].CreatedAt)
-		}
-		return candidates[i].ID < candidates[j].ID
-	})
-
-	claimed := make([]storage.ClaimedExecution, 0, limit)
-	for _, exec := range candidates {
+	var claimed []storage.ClaimedExecution
+	for _, exec := range s.oldestFirst(queue) {
 		if len(claimed) >= limit {
 			break
 		}
-
-		claimable := false
-		expiredLease := false
-
-		switch exec.Status {
-		case storage.StatusPending:
-			if exec.WakeupAt == nil || !exec.WakeupAt.After(now) {
-				claimable = true
-			}
-		case storage.StatusWaiting:
-			if exec.WakeupAt != nil && !exec.WakeupAt.After(now) {
-				claimable = true
-			}
-		case storage.StatusRunning:
-			if exec.LeaseExpiresAt != nil && !exec.LeaseExpiresAt.After(now) {
-				expiredLease = true
-				claimable = true
-			}
-		default:
+		if !isReady(exec, now) || !slices.Contains(workflowNames, exec.WorkflowName) {
 			continue
-		}
-
-		if !claimable {
-			continue
-		}
-
-		if expiredLease && exec.CancelRequested {
-			exec.Status = storage.StatusCanceled
-			exec.LeaseOwner = ""
-			exec.LeaseExpiresAt = nil
-			exec.WakeupAt = nil
-			exec.WaitingSignal = ""
-			exec.Version++
-			exec.UpdatedAt = now
-			continue
-		}
-
-		if expiredLease {
-			exec.Attempt++
-			if exec.MaxAttempts > 0 && exec.Attempt >= exec.MaxAttempts {
-				exec.Status = storage.StatusFailed
-				exec.Error = fmt.Sprintf("max execution attempts (%d) exceeded after lease expiry", exec.MaxAttempts)
-				exec.LeaseOwner = ""
-				exec.LeaseExpiresAt = nil
-				exec.WakeupAt = nil
-				exec.WaitingSignal = ""
-				exec.Version++
-				exec.UpdatedAt = now
-				continue
-			}
 		}
 
 		expires := now.Add(leaseTTL)
 		exec.Status = storage.StatusRunning
-		exec.LeaseOwner = workerID
+		exec.LeaseOwner = leaseOwner
 		exec.LeaseToken++
 		exec.LeaseExpiresAt = &expires
 		exec.WakeupAt = nil
@@ -230,8 +199,57 @@ func (s *Store) ClaimExecutions(ctx context.Context, workerID string, queue stri
 	return claimed, nil
 }
 
+func (s *Store) RecoverExpired(ctx context.Context, queue string, limit int) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := storage.ValidateName(storage.NameQueue, queue); err != nil {
+		return 0, err
+	}
+	if queue == "" {
+		queue = storage.DefaultQueue
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.clock.Now()
+	recovered := 0
+	for _, exec := range s.oldestFirst(queue) {
+		if recovered >= limit {
+			break
+		}
+		if !isLeaseExpired(exec, now) {
+			continue
+		}
+
+		if exec.CancelRequested {
+			exec.Status = storage.StatusCanceled
+		} else {
+			exec.Status = storage.StatusPending
+			exec.Attempt++
+			if attemptsExhausted(exec) {
+				exec.Status = storage.StatusFailed
+				exec.Error = fmt.Sprintf("max execution attempts (%d) exceeded after lease expiry", exec.MaxAttempts)
+			}
+		}
+		exec.LeaseOwner = ""
+		exec.LeaseExpiresAt = nil
+		exec.WakeupAt = nil
+		exec.WaitingSignal = ""
+		exec.Version++
+		exec.UpdatedAt = now
+		recovered++
+	}
+
+	return recovered, nil
+}
+
 func (s *Store) RenewLease(ctx context.Context, execID string, leaseToken int64, leaseTTL time.Duration) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := storage.ValidateName(storage.NameExecutionID, execID); err != nil {
 		return err
 	}
 
@@ -242,7 +260,7 @@ func (s *Store) RenewLease(ctx context.Context, execID string, leaseToken int64,
 	if !ok {
 		return storage.ErrNotFound
 	}
-	if exec.Status != storage.StatusRunning || exec.LeaseToken != leaseToken {
+	if !exec.IsLeasedUnder(leaseToken) {
 		return storage.ErrStaleLease
 	}
 	if exec.CancelRequested {
@@ -260,6 +278,9 @@ func (s *Store) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (
 	if err := ctx.Err(); err != nil {
 		return storage.CommitTurnResult{}, err
 	}
+	if err := req.Validate(); err != nil {
+		return storage.CommitTurnResult{}, err
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -268,8 +289,15 @@ func (s *Store) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (
 	if !ok {
 		return storage.CommitTurnResult{}, storage.ErrNotFound
 	}
-	if exec.Status != storage.StatusRunning || exec.LeaseToken != req.LeaseToken || exec.Version != req.ExpectedVersion {
-		return storage.CommitTurnResult{}, storage.ErrStaleLease
+	now := s.clock.Now()
+	resolved, err := req.Resolve(cloneExecution(exec), s.hasOtherUnconsumedSignal(req), now)
+	if err != nil {
+		return storage.CommitTurnResult{}, err
+	}
+	result := resolved.Result
+	result.LeaseExpiresAt = cloneTimePtr(result.LeaseExpiresAt)
+	if resolved.AlreadyApplied {
+		return result, nil
 	}
 
 	existingEvents := s.journals[req.ExecutionID]
@@ -295,8 +323,6 @@ func (s *Store) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (
 		}
 	}
 
-	now := s.clock.Now()
-
 	for _, ev := range req.Events {
 		cp := cloneEvent(ev)
 		cp.ExecutionID = req.ExecutionID
@@ -310,67 +336,23 @@ func (s *Store) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (
 		s.signals[req.ExecutionID][consumeIdx].ConsumedSeq = req.ConsumeSignal.Seq
 	}
 
-	wokenBySignal := false
-	newStatus := req.NewStatus
-	wakeupAt := cloneTimePtr(req.WakeupAt)
-	waitingSignal := req.WaitingSignal
+	*exec = cloneExecution(&resolved.Execution)
+	return result, nil
+}
 
-	if newStatus == storage.StatusWaiting && waitingSignal != "" {
-		for _, sig := range s.signals[req.ExecutionID] {
-			if sig.Name == waitingSignal && sig.ConsumedSeq == 0 {
-				newStatus = storage.StatusPending
-				wakeupAt = nil
-				waitingSignal = ""
-				wokenBySignal = true
-				break
-			}
-		}
-	}
-
-	if exec.CancelRequested && newStatus != storage.StatusCompleted && newStatus != storage.StatusFailed {
-		if newStatus == storage.StatusCanceled || !req.KeepLease {
-			newStatus = storage.StatusCanceled
-			wakeupAt = nil
-			waitingSignal = ""
-		}
-	}
-
-	exec.Status = newStatus
-	exec.WakeupAt = wakeupAt
-	exec.WaitingSignal = waitingSignal
-	if req.Output != nil {
-		exec.Output = cloneBytes(req.Output)
-	}
-	if req.Error != "" {
-		exec.Error = req.Error
-	}
-
-	var leaseExpires *time.Time
-	if req.KeepLease && newStatus == storage.StatusRunning {
-		exp := now.Add(req.LeaseTTL)
-		exec.LeaseExpiresAt = &exp
-		leaseExpires = cloneTimePtr(&exp)
-	} else {
-		exec.LeaseOwner = ""
-		exec.LeaseExpiresAt = nil
-	}
-
-	exec.Version++
-	exec.UpdatedAt = now
-
-	return storage.CommitTurnResult{
-		NewVersion:     exec.Version,
-		LeaseExpiresAt: leaseExpires,
-		WokenBySignal:  wokenBySignal,
-	}, nil
+func (s *Store) hasOtherUnconsumedSignal(req storage.CommitTurnRequest) bool {
+	return slices.ContainsFunc(s.signals[req.ExecutionID], func(sig storage.Signal) bool {
+		consumed := req.ConsumeSignal != nil && req.ConsumeSignal.ID == sig.ID
+		return sig.Name == req.WaitingSignal && sig.ConsumedSeq == 0 && !consumed
+	})
 }
 
 func (s *Store) DeliverSignal(ctx context.Context, execID string, sig storage.Signal) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if sig.ID == "" || sig.Name == "" {
-		return fmt.Errorf("%w: signal ID and Name are required", storage.ErrInvalidTransition)
+	if err := sig.Validate(execID); err != nil {
+		return err
 	}
 
 	s.mu.Lock()
@@ -380,16 +362,14 @@ func (s *Store) DeliverSignal(ctx context.Context, execID string, sig storage.Si
 	if !ok {
 		return storage.ErrNotFound
 	}
-	if exec.Status.IsTerminal() {
-		return nil
+	if position, accepted := s.signalPositions[execID][sig.ID]; accepted {
+		return sig.RequireSame(s.signals[execID][position])
 	}
-
-	if seen, ok := s.signalIDs[execID]; ok {
-		if _, dup := seen[sig.ID]; dup {
-			return nil
-		}
-	} else {
-		s.signalIDs[execID] = make(map[string]struct{})
+	if exec.Status.IsTerminal() {
+		return storage.ErrExecutionFinished
+	}
+	if s.signalPositions[execID] == nil {
+		s.signalPositions[execID] = make(map[string]int)
 	}
 
 	now := s.clock.Now()
@@ -399,8 +379,8 @@ func (s *Store) DeliverSignal(ctx context.Context, execID string, sig storage.Si
 	if cp.CreatedAt.IsZero() {
 		cp.CreatedAt = now
 	}
+	s.signalPositions[execID][sig.ID] = len(s.signals[execID])
 	s.signals[execID] = append(s.signals[execID], cp)
-	s.signalIDs[execID][sig.ID] = struct{}{}
 
 	if exec.Status == storage.StatusWaiting && exec.WaitingSignal != "" && exec.WaitingSignal == sig.Name {
 		exec.Status = storage.StatusPending
@@ -415,6 +395,9 @@ func (s *Store) DeliverSignal(ctx context.Context, execID string, sig storage.Si
 
 func (s *Store) ListUnconsumedSignals(ctx context.Context, execID string, name string) ([]storage.Signal, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := storage.ValidateSignalQuery(execID, name); err != nil {
 		return nil, err
 	}
 
@@ -436,6 +419,9 @@ func (s *Store) ListUnconsumedSignals(ctx context.Context, execID string, name s
 
 func (s *Store) CancelExecution(ctx context.Context, execID string) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := storage.ValidateName(storage.NameExecutionID, execID); err != nil {
 		return err
 	}
 
@@ -462,8 +448,11 @@ func (s *Store) CancelExecution(ctx context.Context, execID string) error {
 	return nil
 }
 
-func (s *Store) RetryExecution(ctx context.Context, execID string) error {
+func (s *Store) RetryExecution(ctx context.Context, execID string, retry storage.RetryRequest) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := retry.Validate(execID); err != nil {
 		return err
 	}
 
@@ -474,11 +463,13 @@ func (s *Store) RetryExecution(ctx context.Context, execID string) error {
 	if !ok {
 		return storage.ErrNotFound
 	}
-	if exec.Status != storage.StatusFailed && exec.Status != storage.StatusCanceled {
-		return fmt.Errorf("%w: can only retry failed or canceled executions (current status: %s)", storage.ErrInvalidTransition, exec.Status)
-	}
 
 	now := s.clock.Now()
+	marker, alreadyApplied, err := retry.Resolve(execID, exec.Status, s.journals[execID], now)
+	if err != nil || alreadyApplied {
+		return err
+	}
+	s.journals[execID] = append(s.journals[execID], marker)
 	exec.Status = storage.StatusPending
 	exec.Error = ""
 	exec.CancelRequested = false
@@ -496,6 +487,9 @@ func (s *Store) GetExecution(ctx context.Context, execID string) (storage.Execut
 	if err := ctx.Err(); err != nil {
 		return storage.Execution{}, err
 	}
+	if err := storage.ValidateName(storage.NameExecutionID, execID); err != nil {
+		return storage.Execution{}, err
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -509,6 +503,9 @@ func (s *Store) GetExecution(ctx context.Context, execID string) (storage.Execut
 
 func (s *Store) LoadJournal(ctx context.Context, execID string) ([]storage.JournalEvent, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := storage.ValidateName(storage.NameExecutionID, execID); err != nil {
 		return nil, err
 	}
 
@@ -529,6 +526,9 @@ func (s *Store) LoadJournal(ctx context.Context, execID string) ([]storage.Journ
 
 func (s *Store) ListExecutions(ctx context.Context, filter storage.ListExecutionsFilter) ([]storage.Execution, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := filter.Validate(); err != nil {
 		return nil, err
 	}
 

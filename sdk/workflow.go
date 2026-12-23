@@ -7,17 +7,29 @@ import (
 	"log/slog"
 
 	"github.com/edmlovers/camille/engine"
+	"github.com/edmlovers/camille/storage"
 )
 
 type (
 	RetryPolicy      = engine.RetryPolicy
 	DeterminismError = engine.DeterminismError
 	StepError        = engine.StepError
+
+	OutcomeUnknownError  = engine.OutcomeUnknownError
+	ResultLostError      = engine.ResultLostError
+	PayloadTooLargeError = engine.PayloadTooLargeError
+	JournalTooLongError  = engine.JournalTooLongError
+
+	RepeatNotConfirmedError = storage.RepeatNotConfirmedError
+	WorkflowConflictError   = storage.WorkflowConflictError
+	SignalConflictError     = storage.SignalConflictError
+	InvalidNameError        = storage.InvalidNameError
 )
 
 var (
-	ErrTimeout      = engine.ErrTimeout
-	ErrNotCompleted = errors.New("camille: execution has not completed yet")
+	ErrTimeout        = engine.ErrTimeout
+	ErrOutcomeUnknown = engine.ErrOutcomeUnknown
+	ErrNotCompleted   = errors.New("camille: execution has not completed yet")
 )
 
 func NonRetryable(err error) error {
@@ -50,11 +62,7 @@ func (w WorkflowDef[In, Out]) Name() string { return w.name }
 func (w WorkflowDef[In, Out]) Wrap() engine.WorkflowFunc {
 	return func(wctx *engine.WorkflowContext, rawInput []byte) ([]byte, error) {
 		var in In
-		if len(rawInput) > 0 {
-			if err := wctx.Codec().Unmarshal(rawInput, &in); err != nil {
-				return nil, fmt.Errorf("camille: unmarshal workflow %q input: %w", w.name, err)
-			}
-		}
+		wctx.DecodeInput(rawInput, &in)
 		out, err := w.fn(&Context{wctx: wctx}, in)
 		if err != nil {
 			return nil, err

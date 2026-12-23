@@ -45,7 +45,6 @@ func Run(t *testing.T, newStore Factory) {
 		store := newStore(t, clock)
 
 		exec1, created, err := store.CreateExecution(ctx, storage.Execution{
-			ID:             "exec-1",
 			WorkflowName:   "order",
 			Queue:          "orders",
 			IdempotencyKey: "idem-1",
@@ -62,7 +61,6 @@ func Run(t *testing.T, newStore Factory) {
 		}
 
 		execDup, created, err := store.CreateExecution(ctx, storage.Execution{
-			ID:             "exec-2",
 			WorkflowName:   "order",
 			Queue:          "orders",
 			IdempotencyKey: "idem-1",
@@ -74,18 +72,26 @@ func Run(t *testing.T, newStore Factory) {
 		if created {
 			t.Fatalf("expected created=false on duplicate idempotency key")
 		}
-		if execDup.ID != "exec-1" {
-			t.Fatalf("expected existing ID exec-1, got %s", execDup.ID)
+		if execDup.ID != exec1.ID || string(execDup.Input) != `{"id":1}` {
+			t.Fatalf("expected existing execution %s, got %s with input %s", exec1.ID, execDup.ID, execDup.Input)
 		}
 
 		execOtherQ, created, err := store.CreateExecution(ctx, storage.Execution{
-			ID:             "exec-3",
 			WorkflowName:   "order",
 			Queue:          "billing",
 			IdempotencyKey: "idem-1",
 		})
-		if err != nil || !created || execOtherQ.ID != "exec-3" {
+		if err != nil || !created || execOtherQ.ID == exec1.ID {
 			t.Fatalf("expected new execution on different queue, got id=%s created=%v err=%v", execOtherQ.ID, created, err)
+		}
+
+		byID, created, err := store.CreateExecution(ctx, storage.Execution{ID: "exec-1", WorkflowName: "order"})
+		if err != nil || !created || byID.ID != "exec-1" {
+			t.Fatalf("expected explicit ID exec-1, got id=%s created=%v err=%v", byID.ID, created, err)
+		}
+		again, created, err := store.CreateExecution(ctx, storage.Execution{ID: "exec-1", WorkflowName: "order"})
+		if err != nil || created || again.ID != "exec-1" {
+			t.Fatalf("expected existing exec-1, got id=%s created=%v err=%v", again.ID, created, err)
 		}
 	})
 
@@ -112,7 +118,7 @@ func Run(t *testing.T, newStore Factory) {
 			go func(idx int) {
 				defer wg.Done()
 				<-start
-				claimed, err := store.ClaimExecutions(ctx, "worker", storage.DefaultQueue, 30*time.Second, 1)
+				claimed, err := store.ClaimExecutions(ctx, "worker", storage.DefaultQueue, []string{"wf"}, 30*time.Second, 1)
 				if err != nil {
 					t.Errorf("worker %d claim error: %v", idx, err)
 					return
@@ -144,7 +150,7 @@ func Run(t *testing.T, newStore Factory) {
 			t.Fatalf("CreateExecution: %v", err)
 		}
 
-		c1, err := store.ClaimExecutions(ctx, "worker-a", storage.DefaultQueue, 10*time.Second, 1)
+		c1, err := store.ClaimExecutions(ctx, "worker-a", storage.DefaultQueue, []string{"wf"}, 10*time.Second, 1)
 		if err != nil || len(c1) != 1 {
 			t.Fatalf("claim 1 failed: len=%d err=%v", len(c1), err)
 		}
@@ -152,13 +158,14 @@ func Run(t *testing.T, newStore Factory) {
 		ver1 := c1[0].Execution.Version
 
 		clock.Advance(5 * time.Second)
-		cNone, err := store.ClaimExecutions(ctx, "worker-b", storage.DefaultQueue, 10*time.Second, 1)
+		cNone, err := store.ClaimExecutions(ctx, "worker-b", storage.DefaultQueue, []string{"wf"}, 10*time.Second, 1)
 		if err != nil || len(cNone) != 0 {
 			t.Fatalf("expected 0 claimed before expiry, got %d err=%v", len(cNone), err)
 		}
 
 		clock.Advance(6 * time.Second)
-		c2, err := store.ClaimExecutions(ctx, "worker-b", storage.DefaultQueue, 10*time.Second, 1)
+		recoverExpired(t, store, 1)
+		c2, err := store.ClaimExecutions(ctx, "worker-b", storage.DefaultQueue, []string{"wf"}, 10*time.Second, 1)
 		if err != nil || len(c2) != 1 {
 			t.Fatalf("claim 2 failed: len=%d err=%v", len(c2), err)
 		}
@@ -172,6 +179,7 @@ func Run(t *testing.T, newStore Factory) {
 			t.Fatalf("expected ErrStaleLease on zombie RenewLease, got %v", err)
 		}
 		_, err = store.CommitTurn(ctx, storage.CommitTurnRequest{
+			CommitID:        "suite-commit-1",
 			ExecutionID:     "exec-fence",
 			LeaseToken:      tok1,
 			ExpectedVersion: ver1,
@@ -182,6 +190,7 @@ func Run(t *testing.T, newStore Factory) {
 		}
 
 		_, err = store.CommitTurn(ctx, storage.CommitTurnRequest{
+			CommitID:        "suite-commit-2",
 			ExecutionID:     "exec-fence",
 			LeaseToken:      tok2,
 			ExpectedVersion: ver2,
@@ -199,10 +208,11 @@ func Run(t *testing.T, newStore Factory) {
 		store := newStore(t, clock)
 
 		_, _, _ = store.CreateExecution(ctx, storage.Execution{ID: "exec-cp", WorkflowName: "wf"})
-		claimed, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, 30*time.Second, 1)
+		claimed, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, []string{"wf"}, 30*time.Second, 1)
 		ex := claimed[0].Execution
 
 		res1, err := store.CommitTurn(ctx, storage.CommitTurnRequest{
+			CommitID:        "suite-commit-3",
 			ExecutionID:     ex.ID,
 			LeaseToken:      ex.LeaseToken,
 			ExpectedVersion: ex.Version,
@@ -221,6 +231,7 @@ func Run(t *testing.T, newStore Factory) {
 		}
 
 		_, err = store.CommitTurn(ctx, storage.CommitTurnRequest{
+			CommitID:        "suite-commit-4",
 			ExecutionID:     ex.ID,
 			LeaseToken:      ex.LeaseToken,
 			ExpectedVersion: ex.Version,
@@ -231,6 +242,7 @@ func Run(t *testing.T, newStore Factory) {
 		}
 
 		_, err = store.CommitTurn(ctx, storage.CommitTurnRequest{
+			CommitID:        "suite-commit-5",
 			ExecutionID:     ex.ID,
 			LeaseToken:      ex.LeaseToken,
 			ExpectedVersion: res1.NewVersion,
@@ -258,19 +270,21 @@ func Run(t *testing.T, newStore Factory) {
 			MaxAttempts:  2,
 		})
 
-		c1, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, 5*time.Second, 1)
+		c1, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, []string{"wf"}, 5*time.Second, 1)
 		if len(c1) != 1 {
 			t.Fatalf("expected first claim")
 		}
 
 		clock.Advance(6 * time.Second)
-		c2, _ := store.ClaimExecutions(ctx, "w2", storage.DefaultQueue, 5*time.Second, 1)
+		recoverExpired(t, store, 1)
+		c2, _ := store.ClaimExecutions(ctx, "w2", storage.DefaultQueue, []string{"wf"}, 5*time.Second, 1)
 		if len(c2) != 1 || c2[0].Execution.Attempt != 1 {
 			t.Fatalf("expected second claim with attempt=1, got len=%d", len(c2))
 		}
 
 		clock.Advance(6 * time.Second)
-		c3, _ := store.ClaimExecutions(ctx, "w3", storage.DefaultQueue, 5*time.Second, 1)
+		recoverExpired(t, store, 1)
+		c3, _ := store.ClaimExecutions(ctx, "w3", storage.DefaultQueue, []string{"wf"}, 5*time.Second, 1)
 		if len(c3) != 0 {
 			t.Fatalf("expected 0 claims after poison pill, got %d", len(c3))
 		}
@@ -286,9 +300,10 @@ func Run(t *testing.T, newStore Factory) {
 		store := newStore(t, clock)
 
 		_, _, _ = store.CreateExecution(ctx, storage.Execution{ID: "exec-sleep", WorkflowName: "wf"})
-		c1, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, 10*time.Second, 1)
+		c1, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, []string{"wf"}, 10*time.Second, 1)
 		wakeup := clock.Now().Add(10 * time.Minute)
 		_, err := store.CommitTurn(ctx, storage.CommitTurnRequest{
+			CommitID:        "suite-commit-6",
 			ExecutionID:     "exec-sleep",
 			LeaseToken:      c1[0].Execution.LeaseToken,
 			ExpectedVersion: c1[0].Execution.Version,
@@ -300,13 +315,13 @@ func Run(t *testing.T, newStore Factory) {
 		}
 
 		clock.Advance(9 * time.Minute)
-		cEarly, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, 10*time.Second, 1)
+		cEarly, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, []string{"wf"}, 10*time.Second, 1)
 		if len(cEarly) != 0 {
 			t.Fatalf("expected not claimable before wakeup_at")
 		}
 
 		clock.Advance(1 * time.Minute)
-		cReady, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, 10*time.Second, 1)
+		cReady, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, []string{"wf"}, 10*time.Second, 1)
 		if len(cReady) != 1 {
 			t.Fatalf("expected claimable at wakeup_at")
 		}
@@ -318,7 +333,7 @@ func Run(t *testing.T, newStore Factory) {
 		store := newStore(t, clock)
 
 		_, _, _ = store.CreateExecution(ctx, storage.Execution{ID: "exec-sig", WorkflowName: "wf"})
-		c1, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, 10*time.Second, 1)
+		c1, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, []string{"wf"}, 10*time.Second, 1)
 
 		if err := store.DeliverSignal(ctx, "exec-sig", storage.Signal{ID: "s1", Name: "paid", Payload: []byte(`1`)}); err != nil {
 			t.Fatalf("DeliverSignal s1: %v", err)
@@ -332,6 +347,7 @@ func Run(t *testing.T, newStore Factory) {
 		}
 
 		res, err := store.CommitTurn(ctx, storage.CommitTurnRequest{
+			CommitID:        "suite-commit-7",
 			ExecutionID:     "exec-sig",
 			LeaseToken:      c1[0].Execution.LeaseToken,
 			ExpectedVersion: c1[0].Execution.Version,
@@ -350,13 +366,14 @@ func Run(t *testing.T, newStore Factory) {
 			t.Fatalf("expected StatusPending after lost-wakeup prevention, got %s", ex.Status)
 		}
 
-		c2, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, 10*time.Second, 1)
+		c2, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, []string{"wf"}, 10*time.Second, 1)
 		sigs, err := store.ListUnconsumedSignals(ctx, "exec-sig", "paid")
 		if err != nil || len(sigs) != 2 || sigs[0].ID != "s1" || sigs[1].ID != "s2" {
 			t.Fatalf("expected [s1, s2], got %+v err=%v", sigs, err)
 		}
 
 		_, err = store.CommitTurn(ctx, storage.CommitTurnRequest{
+			CommitID:        "suite-commit-8",
 			ExecutionID:     "exec-sig",
 			LeaseToken:      c2[0].Execution.LeaseToken,
 			ExpectedVersion: c2[0].Execution.Version,
@@ -384,7 +401,7 @@ func Run(t *testing.T, newStore Factory) {
 		store := newStore(t, clock)
 
 		_, _, _ = store.CreateExecution(ctx, storage.Execution{ID: "exec-cancel", WorkflowName: "wf"})
-		c1, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, 10*time.Second, 1)
+		c1, _ := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, []string{"wf"}, 10*time.Second, 1)
 
 		if err := store.CancelExecution(ctx, "exec-cancel"); err != nil {
 			t.Fatalf("CancelExecution: %v", err)
@@ -394,6 +411,7 @@ func Run(t *testing.T, newStore Factory) {
 		}
 
 		_, err := store.CommitTurn(ctx, storage.CommitTurnRequest{
+			CommitID:        "suite-commit-9",
 			ExecutionID:     "exec-cancel",
 			LeaseToken:      c1[0].Execution.LeaseToken,
 			ExpectedVersion: c1[0].Execution.Version,
@@ -403,7 +421,7 @@ func Run(t *testing.T, newStore Factory) {
 			t.Fatalf("CommitTurn canceled: %v", err)
 		}
 
-		if err := store.RetryExecution(ctx, "exec-cancel"); err != nil {
+		if err := store.RetryExecution(ctx, "exec-cancel", storage.RetryRequest{ID: "retry"}); err != nil {
 			t.Fatalf("RetryExecution: %v", err)
 		}
 		got, _ := store.GetExecution(ctx, "exec-cancel")
@@ -423,7 +441,7 @@ func Run(t *testing.T, newStore Factory) {
 			if err != nil {
 				t.Fatalf("CreateExecution: %v", err)
 			}
-			c, err := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, 10*time.Second, 1)
+			c, err := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, []string{"wf"}, 10*time.Second, 1)
 			if err != nil || len(c) != 1 {
 				t.Fatalf("claim failed: len=%d err=%v", len(c), err)
 			}
@@ -441,6 +459,7 @@ func Run(t *testing.T, newStore Factory) {
 				defer wg.Done()
 				<-start
 				_, _ = store.CommitTurn(ctx, storage.CommitTurnRequest{
+					CommitID:        "suite-commit-10",
 					ExecutionID:     id,
 					LeaseToken:      ex.LeaseToken,
 					ExpectedVersion: ex.Version,
@@ -460,4 +479,13 @@ func Run(t *testing.T, newStore Factory) {
 			}
 		}
 	})
+
+	runRecoveryCases(t, newStore, baseTime)
+	runCommitCases(t, newStore, baseTime)
+	runIdentityCases(t, newStore, baseTime)
+	runLifecycleCases(t, newStore, baseTime)
+	runRetryCases(t, newStore, baseTime)
+	runSignalCases(t, newStore, baseTime)
+	runLeaseCases(t, newStore, baseTime)
+	runNameCases(t, newStore, baseTime)
 }

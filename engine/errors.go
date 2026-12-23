@@ -11,6 +11,8 @@ var (
 	ErrTimeout = errors.New("camille: timeout")
 
 	ErrWorkflowNotRegistered = errors.New("camille: workflow not registered")
+
+	ErrOutcomeUnknown = errors.New("camille: step outcome unknown")
 )
 
 type NonRetryableError struct {
@@ -52,6 +54,20 @@ func (e *StepError) Error() string {
 	return e.Message
 }
 
+type OutcomeUnknownError struct {
+	StepKey string
+	Attempt int
+	Reason  string
+}
+
+func (e *OutcomeUnknownError) Error() string {
+	return fmt.Sprintf("camille: the outcome of at-most-once step %q (attempt %d) is unknown: %s", e.StepKey, e.Attempt, e.Reason)
+}
+
+func (e *OutcomeUnknownError) Unwrap() error {
+	return ErrOutcomeUnknown
+}
+
 type DeterminismError struct {
 	ExecutionID  string
 	Seq          int64
@@ -63,10 +79,12 @@ type DeterminismError struct {
 }
 
 func (e *DeterminismError) Error() string {
-	if e.Detail != "" {
-		return fmt.Sprintf("determinism violation in execution %s at seq %d: %s (expected %s[%q], actual %s[%q])",
-			e.ExecutionID, e.Seq, e.Detail, e.ExpectedType, e.ExpectedKey, e.ActualType, e.ActualKey)
+	violation := fmt.Sprintf("determinism violation in execution %s at seq %d", e.ExecutionID, e.Seq)
+	if e.Detail == "" {
+		return fmt.Sprintf("%s: expected %s[%q], actual %s[%q]", violation, e.ExpectedType, e.ExpectedKey, e.ActualType, e.ActualKey)
 	}
-	return fmt.Sprintf("determinism violation in execution %s at seq %d: expected %s[%q], actual %s[%q]",
-		e.ExecutionID, e.Seq, e.ExpectedType, e.ExpectedKey, e.ActualType, e.ActualKey)
+	if e.ExpectedType == "" && e.ActualType == "" {
+		return fmt.Sprintf("%s: %s", violation, e.Detail)
+	}
+	return fmt.Sprintf("%s: %s (expected %s[%q], actual %s[%q])", violation, e.Detail, e.ExpectedType, e.ExpectedKey, e.ActualType, e.ActualKey)
 }
