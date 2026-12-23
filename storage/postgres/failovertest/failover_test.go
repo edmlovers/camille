@@ -119,7 +119,7 @@ func TestStandbyOutageLongerThanTheLeaseRepeatsNothing(t *testing.T) {
 
 	c.killStandby()
 	lostAt := time.Now()
-	time.Sleep(4 * leaseTTL)
+	time.Sleep(10 * leaseTTL)
 	expectNothingAcknowledged(t, w, "while the only standby was down", lostAt, time.Now())
 	c.restartStandby()
 	returnedAt := time.Now()
