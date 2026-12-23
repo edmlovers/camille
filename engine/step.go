@@ -96,7 +96,7 @@ func (w *WorkflowContext) attemptStep(stepKey string, attempt int, fn func(conte
 
 	start := w.clock.Now()
 	w.hooks.OnStepStart(stepCtx, w.exec.ID, stepKey, attempt)
-	w.guard.beginStep()
+	w.guard.ranStep = true
 	payload, err := fn(stepCtx)
 	outcome := stepOutcome{payload: payload, err: err, refused: w.guard.takeRefusedCall()}
 	if unencodable, succeeded := err.(*unencodableResult); succeeded {

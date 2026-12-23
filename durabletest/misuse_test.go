@@ -189,3 +189,43 @@ func TestPrimitiveRefusedAfterItsStepReturnedNeverLetsTheExecutionComplete(t *te
 		})
 	}
 }
+
+func TestPrimitiveRefusedInAWorkflowGoroutineWhileParkedFailsTheExecution(t *testing.T) {
+	for name, duringTurn := range map[string]bool{"BeforeTheTurnEnds": true, "AfterTheTurnEnded": false} {
+		t.Run(name, func(t *testing.T) {
+			h := durabletest.New(t)
+			emails, turns := 0, 0
+			release, refused := make(chan struct{}), make(chan struct{})
+			callNow := func() { close(release); <-refused }
+			wf := sdk.NewWorkflow("order", func(ctx *sdk.Context, _ struct{}) (string, error) {
+				turns++
+				if turns == 1 {
+					go func() {
+						defer close(refused)
+						<-release
+						_, _ = sdk.Step(ctx, "email", func(context.Context) (int, error) { emails++; return 1, nil })
+					}()
+				}
+				if duringTurn && turns == 1 {
+					defer callNow()
+				}
+				sdk.Sleep(ctx, time.Minute)
+				return "done", nil
+			})
+			durabletest.Register(h, wf)
+			handle := durabletest.Start(h, wf, struct{}{})
+			h.Drain()
+			if !duringTurn {
+				callNow()
+			}
+			h.Advance(time.Hour)
+			exec := expectStatus(t, h, handle.ID, storage.StatusFailed)
+			if emails != 0 || !strings.Contains(exec.Error, `Step "email"`) {
+				t.Fatalf("expected a failure naming the refused email, got %d emails and %q", emails, exec.Error)
+			}
+			mustRetry(t, h, handle.ID)
+			h.Advance(time.Hour)
+			mustResult(t, handle, "done")
+		})
+	}
+}

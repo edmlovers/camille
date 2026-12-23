@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/edmlovers/camille/storage"
@@ -25,11 +24,11 @@ func (c *refusedCall) Error() string {
 	return "camille: refused a workflow primitive, so it did nothing: " + c.detail
 }
 
-func (g *primitiveGuard) refuse(call *refusedCall) (afterEnd bool) {
+func (g *primitiveGuard) refuse(call *refusedCall) (mustReport bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.ended {
-		return true
+		return g.notRepeated
 	}
 	if g.refused == nil {
 		g.refused = call
@@ -52,28 +51,20 @@ func (g *primitiveGuard) takeRefusedCall() *refusedCall {
 }
 
 func (g *primitiveGuard) end() {
+	_, parked := g.outcome.(suspendWait)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.ended = true
+	g.notRepeated = g.ranStep || parked
 }
 
-func (g *primitiveGuard) beginStep() {
+func (g *primitiveGuard) callNotRepeatedByTheNextTurn() *refusedCall {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.ranStep = true
-}
-
-func (g *primitiveGuard) hasRunStep() bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.ranStep
-}
-
-func (g *primitiveGuard) callRefusedAfterAStep() *refusedCall {
-	if !g.hasRunStep() {
+	if !g.notRepeated {
 		return nil
 	}
-	return g.refusedCall()
+	return g.refused
 }
 
 func (w *WorkflowContext) recordRefusedCall(stepKey string, attempt int, atMostOnce bool, call *refusedCall) error {
@@ -132,8 +123,8 @@ func (t *turn) reportRefusedCall(call *refusedCall) {
 	}
 }
 
-func (t *turn) endingForReportedCall(replayed []storage.JournalEvent, journalLength int) (ending, bool) {
-	if !slices.ContainsFunc(replayed, func(ev storage.JournalEvent) bool { return isStepOutcome(ev.Type) }) {
+func (t *turn) endingForReportedCall(journalLength int) (ending, bool) {
+	if t.exec.LeaseToken == 1 {
 		return ending{}, false
 	}
 	reported, err := untilAnswered(t.worker.checkpointer.ctx, t.worker.storage, t.logger, "ListUnconsumedSignals", func(ctx context.Context) ([]storage.Signal, error) {

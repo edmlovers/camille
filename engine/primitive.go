@@ -16,12 +16,14 @@ var (
 type primitiveGuard struct {
 	owner   string
 	active  bool
+	ranStep bool
 	outcome any
 
 	mu      sync.Mutex
 	refused *refusedCall
-	ranStep bool
 	ended   bool
+
+	notRepeated bool
 }
 
 func newPrimitiveGuard() *primitiveGuard {
@@ -36,9 +38,9 @@ func currentGoroutine() string {
 
 func (w *WorkflowContext) refuseStrayCall(operation string) {
 	call := &refusedCall{detail: fmt.Sprintf(detailStrayPrimitive, operation)}
-	afterEnd := w.guard.refuse(call)
+	mustReport := w.guard.refuse(call)
 	w.logger.Error("camille: refused a workflow primitive outside the workflow goroutine and ended the calling goroutine", "operation", operation)
-	if afterEnd && w.turn != nil && w.guard.hasRunStep() {
+	if mustReport && w.turn != nil {
 		w.turn.reportRefusedCall(call)
 	}
 	runtime.Goexit()
@@ -90,7 +92,7 @@ func (w *WorkflowContext) endAfterRefusedCall() {
 	if w.guard.outcome != nil || call == nil {
 		return
 	}
-	if w.guard.hasRunStep() {
+	if w.guard.ranStep {
 		w.guard.outcome = uncatchableFailure{err: call}
 		return
 	}

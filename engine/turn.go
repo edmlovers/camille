@@ -261,10 +261,10 @@ func (t *turn) play() ending {
 		limits:  cfg.Limits,
 	}
 	output, err, unwound := wctx.runWorkflow(workflow, t.exec.Input)
-	t.refused = wctx.guard.callRefusedAfterAStep()
+	t.refused = wctx.guard.callNotRepeatedByTheNextTurn()
 	end := t.endingOfWorkflow(wctx, output, err, unwound).afterRefusedCall(t.refused)
 	if end.commit != nil && end.commit.NewStatus == storage.StatusCompleted {
-		if reported, found := t.endingForReportedCall(journal, len(wctx.journal)); found {
+		if reported, found := t.endingForReportedCall(len(wctx.journal)); found {
 			return reported
 		}
 	}
