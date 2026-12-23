@@ -443,7 +443,7 @@ func TestMixedOperationsNeitherDeadlockNorCorruptTheJournal(t *testing.T) {
 				case 2:
 					check("CancelExecution", store.CancelExecution(ctx, id))
 				case 3:
-					if check("RetryExecution", store.RetryExecution(ctx, id)) {
+					if check("RetryExecution", store.RetryExecution(ctx, id, storage.RetryRequest{ID: fmt.Sprintf("%d-%d", worker, i)})) {
 						mu.Lock()
 						committed[id]++
 						mu.Unlock()

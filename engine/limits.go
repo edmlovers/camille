@@ -111,10 +111,8 @@ func encodeOversizedResult(err *PayloadTooLargeError) []byte {
 	return encoded
 }
 
-func recordedOversizedResult(failure storage.JournalEvent) *PayloadTooLargeError {
+func recordedOversizedResult(rejection storage.JournalEvent) *PayloadTooLargeError {
 	var recorded oversizedResult
-	if json.Unmarshal(failure.Payload, &recorded) != nil || recorded.Size == 0 {
-		return nil
-	}
-	return &PayloadTooLargeError{Kind: PayloadStepResult, Name: failure.StepKey, Size: recorded.Size, Limit: recorded.Limit}
+	_ = json.Unmarshal(rejection.Payload, &recorded)
+	return &PayloadTooLargeError{Kind: PayloadStepResult, Name: rejection.StepKey, Size: recorded.Size, Limit: recorded.Limit}
 }

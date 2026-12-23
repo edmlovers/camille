@@ -179,8 +179,9 @@ func TestReplaySkipsRetryMarkers(t *testing.T) {
 
 	t.Run("AfterFailedStep", func(t *testing.T) {
 		h := durabletest.New(t)
+		calls := 0
 		wf := sdk.NewWorkflow("failing", func(ctx *sdk.Context, _ struct{}) (string, error) {
-			return sdk.Step(ctx, "charge", func(context.Context) (string, error) { return "", errors.New("declined") })
+			return sdk.Step(ctx, "charge", func(context.Context) (string, error) { calls++; return "", errors.New("declined") })
 		})
 		durabletest.Register(h, wf)
 		handle := durabletest.Start(h, wf, struct{}{})
@@ -191,8 +192,8 @@ func TestReplaySkipsRetryMarkers(t *testing.T) {
 		h.Drain()
 
 		ex, err := handle.Get(context.Background())
-		if err != nil || ex.Status != storage.StatusFailed || ex.Error != "declined" {
-			t.Fatalf("expected the replayed step failure, got status=%s error=%q err=%v", ex.Status, ex.Error, err)
+		if err != nil || ex.Status != storage.StatusFailed || ex.Error != "declined" || calls != 2 {
+			t.Fatalf("expected the step to run and fail again, got status=%s error=%q err=%v", ex.Status, ex.Error, err)
 		}
 		expectMarkers(t, h, handle.ID, 1)
 		res, err := durabletest.ReplayFromJSON(context.Background(), wf, h.ExportJSON(handle.ID))

@@ -48,7 +48,7 @@ func RunAtMostOnce(t *testing.T, backend Backend) {
 	backend.run(t, "AtMostOnceMayRunLateButNeverTwice", atMostOnceMayRunLateButNeverTwice)
 	backend.run(t, "AtMostOnceIsUnknownAfterShutdown", atMostOnceIsUnknownAfterShutdown)
 	backend.run(t, "AtMostOnceDoesNotRunWhenShutdownInterruptsItsStart", atMostOnceDoesNotRunWhenShutdownInterruptsItsStart)
-	backend.run(t, "AtMostOnceIsNotRepeatedAfterCancelAndRetry", atMostOnceIsNotRepeatedAfterCancelAndRetry)
+	backend.run(t, "AtMostOnceIsRepeatedOnlyWithConfirmation", atMostOnceIsRepeatedOnlyWithConfirmation)
 
 	for _, seed := range []uint64{1, 2, 3, 5, 8, 13} {
 		atMostOnceSeededChaos(t, backend, seed)

@@ -125,8 +125,14 @@ func (t *InProcessTransport) CancelExecution(ctx context.Context, execID string)
 	return t.store.CancelExecution(ctx, execID)
 }
 
-func (t *InProcessTransport) RetryExecution(ctx context.Context, execID string) error {
-	if err := t.store.RetryExecution(ctx, execID); err != nil {
+func (t *InProcessTransport) RetryExecution(ctx context.Context, execID string, retry storage.RetryRequest) error {
+	if retry.ID == "" {
+		retry.ID = generateID()
+	}
+	err := retryBriefly(ctx, func(ctx context.Context) error {
+		return t.store.RetryExecution(ctx, execID, retry)
+	})
+	if err != nil {
 		return err
 	}
 	t.wakeByExecID(ctx, execID)

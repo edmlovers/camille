@@ -77,7 +77,7 @@ func (s *operationSource) commitRequest() storage.CommitTurnRequest {
 	}
 	for i := range s.random.IntN(3) {
 		req.Events = append(req.Events, storage.JournalEvent{
-			Seq: int64(len(journal) + i + 1), Type: storage.EventStepCompleted, StepKey: "step", Attempt: i,
+			Seq: int64(len(journal) + i + 1), Type: pick(s.random, storage.EventStepCompleted, storage.EventStepStarted, storage.EventStepOutcomeUnknown, storage.EventStepResultTooLarge), StepKey: "step", Attempt: i,
 			Payload: s.optionalBytes(), Error: pick(s.random, "", "declined"), WakeupAt: s.optionalTime(),
 		})
 	}
@@ -152,14 +152,18 @@ func (s *operationSource) next() operation {
 			return nil, store.CancelExecution(ctx, id)
 		}}
 	default:
-		return operation{fmt.Sprintf("RetryExecution(%s)", id), func(store storage.Store) (any, error) {
-			return nil, store.RetryExecution(ctx, id)
+		retry := storage.RetryRequest{ID: pick(s.random, "", "r1", "r2", "r3", "r4", "r5", "r6"), ConfirmedStart: int64(s.random.IntN(4))}
+		return operation{fmt.Sprintf("RetryExecution(%s, %+v)", id, retry), func(store storage.Store) (any, error) {
+			return nil, store.RetryExecution(ctx, id, retry)
 		}}
 	}
 }
 
-func errorClasses(err error) []bool {
-	return []bool{
+func errorClasses(err error) []any {
+	var unconfirmed *storage.RepeatNotConfirmedError
+	errors.As(err, &unconfirmed)
+	return []any{
+		unconfirmed,
 		err == nil, errors.Is(err, storage.ErrNotFound), errors.Is(err, storage.ErrStaleLease), errors.Is(err, storage.ErrExecutionCanceled),
 		errors.Is(err, storage.ErrExecutionFinished), errors.Is(err, storage.ErrPermanent), errors.Is(err, storage.ErrInvalidTransition),
 	}

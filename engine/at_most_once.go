@@ -33,32 +33,6 @@ func (p *stepPanic) Error() string {
 	return fmt.Sprintf("the step panicked: %v", p.value)
 }
 
-func (w *WorkflowContext) replayStepStart(stepKey string) (attempt int, started bool) {
-	ev, found := w.recordedEvent()
-	if !found {
-		return 0, false
-	}
-	if ev.Type != storage.EventStepStarted || ev.StepKey != stepKey {
-		detail := ""
-		if ev.StepKey == stepKey {
-			detail = detailRecordedWithoutStart
-		}
-		w.abortMismatch(ev, storage.EventStepStarted, stepKey, detail)
-	}
-	w.cursor++
-
-	outcome, found := w.recordedEvent()
-	if !found {
-		return ev.Attempt, true
-	}
-	switch outcome.Type {
-	case storage.EventStepCompleted, storage.EventStepFailed, storage.EventStepRetryScheduled, storage.EventStepOutcomeUnknown:
-	default:
-		w.abortMismatch(outcome, storage.EventStepCompleted, stepKey, detailStartFollowedByOthers)
-	}
-	return ev.Attempt, true
-}
-
 func (w *WorkflowContext) recordStepStart(stepKey string, attempt int) {
 	w.checkpoint([]storage.JournalEvent{{
 		ExecutionID: w.exec.ID,

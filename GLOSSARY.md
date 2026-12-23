@@ -25,8 +25,12 @@ The count of consecutive unproductive claims of an **Execution**, ended by **Lea
 _Avoid_: Retry count, step attempt
 
 **At-Most-Once Step**:
-A step that records its start before it runs and runs again only if it returned a known error, never when its outcome is unknown.
+A step that records its start before it runs and runs again only if it returned a known error; when its side effect may have happened, only a **Retry** that confirms that start repeats it.
 _Avoid_: Exactly-once step, non-retryable step
+
+**Retry**:
+An operator's request to resume a failed or canceled **Execution**, recorded once per retry ID as a marker **Journal Event** that makes a step failure directly before it run again.
+_Avoid_: Restart, replay, step attempt
 
 **Lease**:
 A time-bounded exclusive claim held by a worker over a running **Execution**, extended periodically by heartbeat renewal.

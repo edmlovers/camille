@@ -206,7 +206,7 @@ func TestAtMostOnceStepKeepsSuccessAfterItsTimeout(t *testing.T) {
 	}
 }
 
-func TestUnhandledUnknownOutcomeFailsExecutionAndSurvivesOperatorRetry(t *testing.T) {
+func TestUnhandledUnknownOutcomeFailsExecutionAndRejectsPlainRetry(t *testing.T) {
 	h := durabletest.New(t)
 	calls := 0
 	wf := payOnce(func(context.Context) (string, error) {
@@ -224,10 +224,7 @@ func TestUnhandledUnknownOutcomeFailsExecutionAndSurvivesOperatorRetry(t *testin
 			t.Fatalf("expected a failure naming the unknown outcome, got %s (%s) err=%v", exec.Status, exec.Error, err)
 		}
 		expectUnknownReplay(t, h, wf, handle.ID)
-		if err := h.Client.Retry(context.Background(), handle.ID); err != nil {
-			t.Fatalf("Retry: %v", err)
-		}
-		h.Drain()
+		expectNeedsConfirmation(t, h, handle.ID)
 	}
 	if calls != 1 {
 		t.Fatalf("the step ran %d times", calls)
@@ -404,12 +401,8 @@ func TestCrashOnLastExecutionAttemptFailsBeforeWorkflowSeesUnknownOutcome(t *tes
 	}
 	expectEvents(t, h, handle.ID, storage.EventStepStarted)
 
-	if err := h.Client.Retry(context.Background(), handle.ID); err != nil {
-		t.Fatalf("Retry: %v", err)
+	expectNeedsConfirmation(t, h, handle.ID)
+	if calls != 1 {
+		t.Fatalf("the step ran %d times", calls)
 	}
-	h.Drain()
-	if out, err := handle.Result(context.Background()); err != nil || out != "handled" || handled != 1 || calls != 1 {
-		t.Fatalf("expected the retry to surface the unknown outcome without a second run, got %q handled=%d calls=%d err=%v", out, handled, calls, err)
-	}
-	expectEvents(t, h, handle.ID, storage.EventStepStarted, storage.EventRetryMarker, storage.EventStepOutcomeUnknown)
 }

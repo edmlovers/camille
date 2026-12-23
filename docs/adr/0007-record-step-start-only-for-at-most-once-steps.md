@@ -16,8 +16,16 @@ When the side effect may have happened, the outcome is recorded as unknown and t
 
 Every other returned error is a known outcome and follows the retry policy, with a new start record per attempt. The step's author must not return a plain error when the side effect may have happened.
 
+## Manual Retry
+
+A **Retry** repeats a step only if nothing was recorded after its failure. For an at-most-once step whose outcome is unknown, or that started without any outcome, the store rejects the retry unless it confirms the journal sequence of that start. The confirmation is kept in the retry marker. Naming the start, rather than passing a yes/no flag, keeps a delayed or second retry from approving a later start that nobody has checked.
+
+A step that succeeded but whose result was over the payload limit is treated the same way: the outcome is known, and it is that the side effect happened, so a plain retry must not repeat it.
+
 ## Consequences
 
+- A **Retry** offers only two choices for an unknown outcome at the end of the journal: repeat the step or leave the **Execution** as it is. It cannot record that the side effect did happen, nor hand the unknown outcome to the workflow again. A workflow that wants to survive an unknown outcome should handle it and record something, such as another step, before it can fail.
+- Confirming does not stop the first run. If its worker is only stalled or partitioned, both can take effect.
 - If a worker stalls or loses its **Lease** after its start was acknowledged but before the step runs, another worker can record the outcome as unknown first, and the stalled worker can then still run the step. It runs once at most, but "unknown" does not mean "finished": the side effect may still happen after the workflow has seen the error. Checking the **Lease** again would only make this window smaller. Before repeating the side effect under another step, a workflow should confirm with the external system, ideally with an idempotency key there.
 - The guarantee covers one step call. A workflow that handles the error by calling the step again runs it again.
 - Changing a step between ordinary and at-most-once is a journal mismatch wherever the step has recorded an event; guard the change with `Version`. An ordinary step that crashed or is still running has recorded nothing, so code that now marks it at-most-once cannot see that run and may repeat it.

@@ -10,4 +10,5 @@
 - A backend reports a write it can never accept with a distinct permanent error.
 - Recovering expired **Lease**s is a separate operation from claiming ready work.
 - Every commit carries a `CommitID`. Resending the last applied commit succeeds instead of returning `ErrStaleLease`, which makes a lost response safe to retry. If the commit was meant to keep the **Lease** and the **Fencing Token** has since changed, the result is still `ErrStaleLease`.
+- Every **Retry** carries an ID, stored in the retry marker it appends to the journal. Resending it succeeds without a second marker for as long as the **Execution** exists, even after it has run or failed again, and needs no extra table or index. The price is that a retry reads the outline of one journal, which the journal limit bounds. An ID is known only once its retry was applied: a rejected retry leaves no trace, and an ID reused with a different confirmation is rejected.
 - Renewing a **Lease** never changes `Version`. A backend that stores both in one object resolves the write conflict internally and reports `ErrStaleLease` only when the **Lease** is really gone.

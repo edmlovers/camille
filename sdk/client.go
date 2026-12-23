@@ -134,8 +134,22 @@ func (c *Client) Cancel(ctx context.Context, execID string) error {
 	return c.proto.CancelExecution(ctx, execID)
 }
 
-func (c *Client) Retry(ctx context.Context, execID string) error {
-	return c.proto.RetryExecution(ctx, execID)
+type RetryOption func(*storage.RetryRequest)
+
+func WithRetryID(id string) RetryOption {
+	return func(r *storage.RetryRequest) { r.ID = id }
+}
+
+func WithConfirmedRepeat(startSeq int64) RetryOption {
+	return func(r *storage.RetryRequest) { r.ConfirmedStart = startSeq }
+}
+
+func (c *Client) Retry(ctx context.Context, execID string, opts ...RetryOption) error {
+	var retry storage.RetryRequest
+	for _, opt := range opts {
+		opt(&retry)
+	}
+	return c.proto.RetryExecution(ctx, execID, retry)
 }
 
 func (c *Client) GetExecution(ctx context.Context, execID string) (storage.Execution, error) {

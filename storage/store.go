@@ -53,13 +53,14 @@ const (
 	EventStepRetryScheduled EventType = "step_retry_scheduled"
 	EventStepStarted        EventType = "step_started"
 	EventStepOutcomeUnknown EventType = "step_outcome_unknown"
+	EventStepResultTooLarge EventType = "step_result_too_large"
 	EventSleepScheduled     EventType = "sleep_scheduled"
 	EventSleepCompleted     EventType = "sleep_completed"
 	EventWaitSignal         EventType = "wait_signal_scheduled"
 	EventSignalReceived     EventType = "signal_received"
 	EventSignalTimedOut     EventType = "signal_timed_out"
 	EventVersionMarker      EventType = "version_marker"
-	EventRetryMarker        EventType = "retry_marker"
+	EventRetryMarker        EventType = "execution_retried"
 )
 
 type JournalEvent struct {
@@ -140,7 +141,7 @@ type Store interface {
 
 	CancelExecution(ctx context.Context, execID string) error
 
-	RetryExecution(ctx context.Context, execID string) error
+	RetryExecution(ctx context.Context, execID string, retry RetryRequest) error
 
 	GetExecution(ctx context.Context, execID string) (Execution, error)
 

@@ -16,7 +16,7 @@ type EngineProtocol interface {
 	DeliverSignal(ctx context.Context, execID string, sig storage.Signal) error
 	ListUnconsumedSignals(ctx context.Context, execID string, name string) ([]storage.Signal, error)
 	CancelExecution(ctx context.Context, execID string) error
-	RetryExecution(ctx context.Context, execID string) error
+	RetryExecution(ctx context.Context, execID string, retry storage.RetryRequest) error
 	GetExecution(ctx context.Context, execID string) (storage.Execution, error)
 	LoadJournal(ctx context.Context, execID string) ([]storage.JournalEvent, error)
 	ListExecutions(ctx context.Context, filter storage.ListExecutionsFilter) ([]storage.Execution, error)
