@@ -279,7 +279,7 @@ func stuckCommitsDelayNoOtherExecution(w *world) {
 	for i := range 5 {
 		w.awaitStatus(fmt.Sprint("healthy-", i), storage.StatusCompleted)
 	}
-	if elapsed := time.Since(began); elapsed > w.ttl {
+	if elapsed := time.Since(began); elapsed > w.ttl+w.allowance {
 		w.t.Fatalf("stuck commits delayed the others by %s", elapsed)
 	}
 	time.Sleep(3 * w.ttl)

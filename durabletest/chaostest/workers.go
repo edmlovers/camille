@@ -64,7 +64,7 @@ func crashedWorkerIsRecoveredDespiteErrors(w *world) {
 	survivor.start()
 	began := time.Now()
 	w.awaitStatus("crashed-1", storage.StatusCompleted)
-	if elapsed := time.Since(began); elapsed > 4*w.ttl {
+	if elapsed := time.Since(began); elapsed > 4*w.ttl+w.allowance {
 		w.t.Fatalf("isolated errors held back recovery for %s", elapsed)
 	}
 }
@@ -89,10 +89,12 @@ func droppedClaimResponsesCostNoAttempt(w *world) {
 		drop := worker.faults.DropResponse(storagetest.Target{Method: storagetest.MethodClaimExecutions})
 		id := fmt.Sprint("orphaned-", round)
 		startAs(w, wf, id, struct{}{}, sdk.WithMaxAttempts(1))
-		w.awaitStatus(id, storage.StatusCompleted)
+		if exec := w.awaitStatus(id, storage.StatusCompleted); exec.LeaseToken != 1 || exec.Attempt != 0 {
+			w.t.Fatalf("expected %s to finish under its orphaned claim, got token %d attempt %d", id, exec.LeaseToken, exec.Attempt)
+		}
 		drop.Release()
 	}
-	if elapsed := time.Since(began); elapsed > w.ttl {
+	if elapsed := time.Since(began); elapsed > w.ttl+w.allowance {
 		w.t.Fatalf("orphaned claims waited %s for their leases to expire", elapsed)
 	}
 	active.release()
@@ -354,7 +356,7 @@ func shutdownAbandonsStepIgnoringCancellation(w *world) {
 
 	began := time.Now()
 	leaving.shutdown()
-	if elapsed := time.Since(began); elapsed > 2*w.ttl {
+	if elapsed := time.Since(began); elapsed > 2*w.ttl+w.allowance {
 		w.t.Fatalf("a step ignoring cancellation held up shutdown for %s", elapsed)
 	}
 	if exec := w.execution("leaving-1"); exec.Status != storage.StatusRunning {

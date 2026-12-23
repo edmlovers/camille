@@ -21,20 +21,26 @@ type Backend struct {
 	Open     func(t *testing.T) Connect
 	Isolate  func(t *testing.T, scenario func(t *testing.T))
 	LeaseTTL time.Duration
+
+	ProcessingAllowance time.Duration
 }
 
 type world struct {
-	t       *testing.T
-	ttl     time.Duration
-	connect Connect
-	store   storage.Store
+	t         *testing.T
+	ttl       time.Duration
+	allowance time.Duration
+	connect   Connect
+	store     storage.Store
 }
 
 func (b Backend) run(t *testing.T, name string, scenario func(w *world)) {
 	t.Run(name, func(t *testing.T) {
 		b.Isolate(t, func(t *testing.T) {
 			connect := b.Open(t)
-			scenario(&world{t: t, ttl: b.LeaseTTL, connect: connect, store: connect(storage.RealClock{})})
+			scenario(&world{
+				t: t, ttl: b.LeaseTTL, allowance: b.ProcessingAllowance,
+				connect: connect, store: connect(storage.RealClock{}),
+			})
 		})
 	})
 }

@@ -131,9 +131,7 @@ func (c faultyConn) Read(buffer []byte) (int, error) {
 	return n, err
 }
 
-func openPoolWithCommitFault(t *testing.T, base *pgxpool.Pool, fault *commitFault) *pgxpool.Pool {
-	t.Helper()
-	config := base.Config()
+func (f *commitFault) intercept(config *pgxpool.Config) {
 	config.ConnConfig.TLSConfig = nil
 	config.ConnConfig.Fallbacks = nil
 	dial := config.ConnConfig.DialFunc
@@ -142,8 +140,14 @@ func openPoolWithCommitFault(t *testing.T, base *pgxpool.Pool, fault *commitFaul
 		if err != nil {
 			return nil, err
 		}
-		return faultyConn{conn, fault, new(atomic.Bool)}, nil
+		return faultyConn{conn, f, new(atomic.Bool)}, nil
 	}
+}
+
+func openPoolLike(t *testing.T, base *pgxpool.Pool, configure func(config *pgxpool.Config)) *pgxpool.Pool {
+	t.Helper()
+	config := base.Config()
+	configure(config)
 	pool, err := pgxpool.NewWithConfig(context.Background(), config)
 	if err != nil {
 		t.Fatal(err)
@@ -170,7 +174,7 @@ func TestResendAfterConnectionLostDuringCommit(t *testing.T) {
 			fault := &commitFault{reachesStore: tc.applied}
 			observing := postgrestest.NewPool(t)
 			observer := postgrestest.NewStoreOn(t, observing, fixedClock(baseTime))
-			store := postgrestest.NewStoreOn(t, openPoolWithCommitFault(t, observing, fault), fixedClock(baseTime))
+			store := postgrestest.NewStoreOn(t, openPoolLike(t, observing, fault.intercept), fixedClock(baseTime))
 			mustCreate(t, store, storage.Execution{ID: "exec", WorkflowName: "wf"})
 			held := mustClaimOne(t, store)
 			if err := store.DeliverSignal(ctx, "exec", storage.Signal{ID: "s1", Name: "go"}); err != nil {
