@@ -16,6 +16,7 @@ import (
 type Method string
 
 const (
+	MethodProbe                 Method = "Probe"
 	MethodCreateExecution       Method = "CreateExecution"
 	MethodClaimExecutions       Method = "ClaimExecutions"
 	MethodRecoverExpired        Method = "RecoverExpired"
@@ -36,6 +37,7 @@ var (
 	errCallRejected       = fmt.Errorf("%w: call rejected", ErrInjected)
 	errResponseDropped    = fmt.Errorf("%w: response dropped", ErrInjected)
 	errStorageUnavailable = fmt.Errorf("%w: storage unavailable", ErrInjected)
+	errWritesUnavailable  = fmt.Errorf("%w: storage accepts no writes", ErrInjected)
 )
 
 type FaultyStore struct {
@@ -50,6 +52,15 @@ var _ storage.Store = (*FaultyStore)(nil)
 
 func NewFaultyStore(inner storage.Store) *FaultyStore {
 	return &FaultyStore{inner: inner, recorded: make(chan struct{})}
+}
+
+func (m Method) isRead() bool {
+	switch m {
+	case MethodGetExecution, MethodLoadJournal, MethodListExecutions, MethodListUnconsumedSignals:
+		return true
+	default:
+		return false
+	}
 }
 
 type Target struct {
@@ -71,6 +82,7 @@ const (
 	faultHold
 	faultDelay
 	faultOutage
+	faultWriteOutage
 	faultChaos
 )
 
@@ -171,6 +183,10 @@ func (s *FaultyStore) StartOutage() *Fault {
 	return s.install(&Fault{kind: faultOutage, err: errStorageUnavailable})
 }
 
+func (s *FaultyStore) StartWriteOutage() *Fault {
+	return s.install(&Fault{kind: faultWriteOutage, err: errWritesUnavailable})
+}
+
 func (s *FaultyStore) StartChaos(chaos Chaos) *Fault {
 	chaos.mustBeValid()
 	return s.install(&Fault{kind: faultChaos, chaos: &chaosSource{Chaos: chaos, streams: make(map[storeCall]*rand.Rand)}})
@@ -263,6 +279,13 @@ type pause struct {
 	delay time.Duration
 }
 
+func (s *FaultyStore) rejectDuringOutageLocked(call storeCall) error {
+	if err := s.rejectLocked(faultOutage, call); err != nil || call.method.isRead() {
+		return err
+	}
+	return s.rejectLocked(faultWriteOutage, call)
+}
+
 func (s *FaultyStore) rejectLocked(kind faultKind, call storeCall) error {
 	fault := s.firstFaultLocked(kind, call)
 	if fault == nil {
@@ -275,7 +298,7 @@ func (s *FaultyStore) rejectLocked(kind faultKind, call storeCall) error {
 func (s *FaultyStore) enter(call storeCall) ([]pause, []chaosDraw, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.rejectLocked(faultOutage, call); err != nil {
+	if err := s.rejectDuringOutageLocked(call); err != nil {
 		return nil, nil, err
 	}
 	var pauses []pause
@@ -317,7 +340,7 @@ func (p pause) wait(ctx context.Context, call storeCall) error {
 func (s *FaultyStore) admit(call storeCall, draws []chaosDraw) (dropped *Fault, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.rejectLocked(faultOutage, call); err != nil {
+	if err := s.rejectDuringOutageLocked(call); err != nil {
 		return nil, err
 	}
 	if err := s.rejectLocked(faultFail, call); err != nil {
@@ -380,6 +403,12 @@ func invokeWithoutResult(ctx context.Context, s *FaultyStore, call storeCall, in
 		return struct{}{}, inner()
 	})
 	return err
+}
+
+func (s *FaultyStore) Probe(ctx context.Context) error {
+	return invokeWithoutResult(ctx, s, storeCall{method: MethodProbe}, func() error {
+		return s.inner.Probe(ctx)
+	})
 }
 
 func (s *FaultyStore) CreateExecution(ctx context.Context, exec storage.Execution) (storage.Execution, bool, error) {

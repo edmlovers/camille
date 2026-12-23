@@ -93,7 +93,7 @@ func (p *poller) unansweredClaims(ctx context.Context, limit int) ([]claimedExec
 	if limit == 0 {
 		return nil, context.Cause(ctx)
 	}
-	running, err := callStorage(ctx, p.storage, p.storage.timing.callTimeout, func(ctx context.Context) ([]storage.Execution, error) {
+	running, err := callStorage(ctx, p.storage.timing.callTimeout, func(ctx context.Context) ([]storage.Execution, error) {
 		return p.storage.proto.ListExecutions(ctx, storage.ListExecutionsFilter{Queue: p.storage.queue, Status: storage.StatusRunning})
 	})
 	if err != nil {
@@ -121,13 +121,11 @@ func (p *poller) unansweredClaims(ctx context.Context, limit int) ([]claimedExec
 
 func (p *poller) confirmClaim(ctx context.Context, candidate storage.Execution) (claim claimedExecution, confirmed bool, err error) {
 	sentAt := time.Now()
-	_, err = callStorage(ctx, p.storage, p.storage.timing.renewTimeout, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, p.storage.proto.RenewLease(ctx, candidate.ID, candidate.LeaseToken, p.storage.leaseTTL)
-	})
+	err = p.storage.renew(ctx, candidate.ID, candidate.LeaseToken)
 	if err != nil && !errors.Is(err, storage.ErrExecutionCanceled) {
 		return claimedExecution{}, false, err
 	}
-	current, err := callStorage(ctx, p.storage, p.storage.timing.callTimeout, func(ctx context.Context) (storage.Execution, error) {
+	current, err := callStorage(ctx, p.storage.timing.callTimeout, func(ctx context.Context) (storage.Execution, error) {
 		return p.storage.proto.GetExecution(ctx, candidate.ID)
 	})
 	confirmed = err == nil && current.IsLeasedUnder(candidate.LeaseToken) && current.LeaseOwner == p.storage.leaseOwner
@@ -140,7 +138,7 @@ func (p *poller) forgetLostClaims(ctx context.Context) {
 	}
 	p.nextCleanup = time.Now().Add(p.storage.leaseTTL)
 	for _, exec := range p.held.unsettled() {
-		current, err := callStorage(ctx, p.storage, p.storage.timing.callTimeout, func(ctx context.Context) (storage.Execution, error) {
+		current, err := callStorage(ctx, p.storage.timing.callTimeout, func(ctx context.Context) (storage.Execution, error) {
 			return p.storage.proto.GetExecution(ctx, exec.ID)
 		})
 		if storage.IsTransient(err) {

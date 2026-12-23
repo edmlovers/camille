@@ -347,6 +347,7 @@ func TestCanceledCallDoesNotUseUpAFault(t *testing.T) {
 
 func callEveryMethod(ctx context.Context, store storage.Store) map[storagetest.Method]error {
 	errs := make(map[storagetest.Method]error)
+	errs[storagetest.MethodProbe] = store.Probe(ctx)
 	_, _, errs[storagetest.MethodCreateExecution] = store.CreateExecution(ctx, storage.Execution{ID: "created", WorkflowName: workflow})
 	_, errs[storagetest.MethodClaimExecutions] = store.ClaimExecutions(ctx, "worker", "", []string{workflow}, leaseTTL, 1)
 	_, errs[storagetest.MethodRecoverExpired] = store.RecoverExpired(ctx, "", 1)
@@ -380,6 +381,30 @@ func TestOutageFailsEveryMethodUntilReleased(t *testing.T) {
 	}
 
 	outage.Release()
+	_, err := f.commit(ctx, "a")
+	expectSuccess(t, err)
+}
+
+func TestWriteOutageFailsOnlyWritesUntilReleased(t *testing.T) {
+	ctx := testContext(t)
+	f := newFixture(t, "a")
+	outage := f.faulty.StartWriteOutage()
+
+	for method, err := range callEveryMethod(ctx, f.faulty) {
+		switch method {
+		case storagetest.MethodGetExecution, storagetest.MethodLoadJournal, storagetest.MethodListExecutions, storagetest.MethodListUnconsumedSignals:
+			expectSuccess(t, err)
+		default:
+			expectTransient(t, err)
+			expectSuccess(t, outage.WaitFor(ctx, method, "", 1))
+		}
+	}
+	if exec, err := f.inner.GetExecution(ctx, "a"); err != nil || exec.CancelRequested {
+		t.Fatalf("expected the inner store untouched, got %+v err=%v", exec, err)
+	}
+
+	outage.Release()
+	expectSuccess(t, f.faulty.Probe(ctx))
 	_, err := f.commit(ctx, "a")
 	expectSuccess(t, err)
 }

@@ -3,6 +3,7 @@ package failovertest
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -75,6 +76,7 @@ func prepareWrites(t *testing.T, store *postgres.Store, prefix string) []write {
 	mustAccept(t, "create", create(signaled))
 	mustAccept(t, "create", create(canceled))
 	return []write{
+		{"Probe", store.Probe},
 		{"CreateExecution", create(prefix + "-new")},
 		{"CommitTurn", commit(running, storage.StatusRunning)},
 		{"DeliverSignal", func(ctx context.Context) error {
@@ -90,16 +92,22 @@ func prepareWrites(t *testing.T, store *postgres.Store, prefix string) []write {
 func TestNothingIsAcknowledgedWithoutTheStandby(t *testing.T) {
 	requestedSize(t)
 	c := startCluster(t, synchronousStandbys)
+	c.sql(c.primary, `
+		CREATE ROLE camille_app LOGIN PASSWORD 'camille' NOSUPERUSER NOREPLICATION;
+		GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO camille_app`)
 	settings := []struct {
 		name       string
+		role       string
 		parameters map[string]string
 	}{
-		{"supported settings", map[string]string{"pool_max_conns": "10"}},
-		{"statement_timeout below the call timeout", map[string]string{"pool_max_conns": "10", "statement_timeout": "500"}},
+		{"supported settings", "camille", map[string]string{"pool_max_conns": "10"}},
+		{"statement_timeout below the call timeout", "camille", map[string]string{"pool_max_conns": "10", "statement_timeout": "500"}},
+		{"role with table privileges only", "camille_app", map[string]string{"pool_max_conns": "10"}},
 	}
 	writes := make([][]write, len(settings))
 	for i, setting := range settings {
-		store := openStore(t, c.dsn(c.primary.published, setting.parameters))
+		dsn := strings.Replace(c.dsn(c.primary.published, setting.parameters), "//camille:", "//"+setting.role+":", 1)
+		store := openStore(t, dsn)
 		writes[i] = prepareWrites(t, store, "setting-"+string(rune('a'+i)))
 	}
 	c.killStandby()

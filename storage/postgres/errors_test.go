@@ -125,6 +125,7 @@ func TestCanceledContextIsReported(t *testing.T) {
 		"CreateExecution": createErr, "GetExecution": getErr, "ListExecutions": listErr, "LoadJournal": loadErr,
 		"CancelExecution": store.CancelExecution(ctx, "exec"), "RetryExecution": store.RetryExecution(ctx, "exec", storage.RetryRequest{ID: "retry"}),
 		"ClaimExecutions": claimErr, "RecoverExpired": recoverErr, "CommitTurn": commitErr, "ListUnconsumedSignals": signalsErr,
+		"Probe":         store.Probe(ctx),
 		"RenewLease":    store.RenewLease(ctx, "exec", 1, time.Second),
 		"DeliverSignal": store.DeliverSignal(ctx, "exec", storage.Signal{ID: "s1", Name: "go"}),
 	} {

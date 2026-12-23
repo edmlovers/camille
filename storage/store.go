@@ -139,6 +139,8 @@ type ListExecutionsFilter struct {
 }
 
 type Store interface {
+	Probe(ctx context.Context) error
+
 	CreateExecution(ctx context.Context, exec Execution) (stored Execution, created bool, err error)
 
 	ClaimExecutions(ctx context.Context, leaseOwner string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]ClaimedExecution, error)
