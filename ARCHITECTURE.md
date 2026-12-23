@@ -23,13 +23,13 @@ Defaults are configurable starting points, not measured values: set `engine.Conf
 
 Reaching a limit exactly is allowed; only going over it has consequences:
 
-- **Payload** (256 KB = 262,144 bytes) is measured after encoding, before anything is sent to the store. `Start` and `Signal` return `*PayloadTooLargeError`. An oversized step result is recorded as `step_result_too_large` without its data. It fails the execution, and the workflow code cannot catch the failure. A manual retry runs an ordinary step again, so it can complete under a higher limit; an at-most-once step already had its side effect, so repeating it needs an explicit confirmation (ADR-0007). An oversized output is not recorded, so a retry under a higher limit can complete. Data already accepted by the store is never checked again, so lowering the limit does not break existing executions.
+- **Payload** (256 KB = 262,144 bytes) is measured after encoding, before anything is sent to the store. `Start` and `Signal` return `*PayloadTooLargeError`. An oversized step result is recorded as `step_result_lost` without its data. It fails the execution with a `*ResultLostError`; the retry policy does not apply and the workflow code cannot catch the failure. A manual retry runs an ordinary step again, so it can complete under a higher limit; an at-most-once step already had its side effect, so repeating it needs an explicit confirmation (ADR-0007). A step result that the codec cannot encode is handled in the same way. An oversized output is not recorded, so a retry under a higher limit can complete. Data already accepted by the store is never checked again, so lowering the limit does not break existing executions.
 - **Journal**: a primitive starts only if all the events it can need fit (two for `Sleep` and `WaitForEvent`, one for each step attempt and `Version`, but two for each attempt of an at-most-once step: its start and its outcome); otherwise the execution fails before the step runs. The failure is stored on the execution and needs no journal event, so retrying under a higher limit continues where it stopped. Each manual retry adds one marker event, even to a full journal, and a step that it re-runs needs room like any other. If a lowered limit leaves no room for the unknown outcome of a started at-most-once step, the execution fails with the limit error and the step does not run again without confirmation. Warnings start at `WarnJournalEvents` (by default half the limit) and repeat at every fifth of the remaining distance.
 - **Duration** is measured from `CreatedAt` when a worker makes progress on the execution, and logged about once per elapsed `WarnDuration`.
 
 Error text is not a payload: beyond 16 KB it is cut at a character boundary and marked `[truncated from N bytes]`.
 
-Finished executions are deleted after 7 days, or 30 days when `failed`; both are configurable and can be turned off. Deleting an execution also frees its idempotency key, so reusing that key afterwards creates a new execution.
+Finished executions are kept forever for now. Retention is planned for M3 (#16): deletion after 7 days, or 30 days when `failed`, both configurable and possible to turn off. Deleting an execution will also free its idempotency key, so reusing that key afterwards will create a new execution.
 
 ---
 
@@ -94,6 +94,8 @@ Client calls (start, signal, cancel, retry) go straight to the store so the call
 
 The Poller reserves Runner slots before claiming, up to `MaxConcurrency`. Each execution has at most one write and one renewal in flight, on its own goroutine, so the write limit equals `MaxConcurrency` and any number of stuck executions leaves the others' capacity free. Every storage call has a timeout, after which the same request (same `CommitID`) is sent again.
 
+`Engine.ProcessOnce` runs one round without these loops: recover, claim, and run the claimed turns. It uses the same call timeouts and a `LeaseOwner` that is unique per call. As a deliberate exception it recovers expired leases without the startup wait, because `durabletest` relies on recovery happening as soon as the virtual clock moves (ADR-0005). A claim whose response it loses is left to lease expiry.
+
 A lost lease or a cancellation cancels the active step's context, but never a pending commit: only the store's answer settles it. The Recoverer counts any definite answer from the store as a successful call. While waiting, it probes with a read of its own, so an idle or fully occupied worker still notices an outage.
 
 ### Turn-Based Journal Replay
@@ -101,7 +103,7 @@ A lost lease or a cancellation cancels the active step's context, but never a pe
 2. The worker loads the append-only `JournalEvent` list and replays the workflow function:
    - Completed `Step` / `Sleep` / `WaitForEvent` entries return cached results from the journal.
    - A failed step whose failure is directly followed by a retry marker runs again, starting from attempt 1 of its retry policy. See "Manual Retry" below.
-   - If the code diverges from the journal, the runner logs a `DeterminismError` with a human-readable diff (`expected` vs `actual` at `seq`) and releases the execution with backoff (`MismatchBackoff`, by default 30 s doubling up to 10 min, 7.5 min in total for 5 attempts). It fails only after `MaxAttempts` without progress (ADR-0008). Returning before a recorded event is reached is also a mismatch.
+   - If the code diverges from the journal, the runner logs a `DeterminismError` with a human-readable diff (`expected` vs `actual` at `seq`) and releases the execution with backoff (`MismatchBackoff`, by default 30 s doubling up to 10 min, 7.5 min in total for 5 attempts). It fails only after `MaxAttempts` without progress (ADR-0008). Returning, panicking, or failing before a recorded event is reached is also a mismatch and keeps the original error text. So is a workflow input or a recorded step result that this code cannot decode. A signal payload that cannot be decoded is returned to the workflow as an error.
 3. When the workflow reaches a new `Step`, the step executes in-turn while the Heartbeater renews the lease via `RenewLease` (at `leaseTTL / 3`).
 4. At each checkpoint (at-most-once step started, step completed/failed/outcome unknown, sleep scheduled, waiting for signal, or workflow completed/failed), the Checkpointer commits atomically via `CommitTurn` with `(ExecutionID, LeaseToken, ExpectedVersion, CommitID)`. The Runner continues only after the store acknowledges it (ADR-0005). Error text is turned into valid UTF-8 without NUL bytes before it is recorded, and the workflow sees that same text live and on replay.
 5. The turn ends when the execution parks, reaches a terminal state, or loses its lease. While parked on `Sleep` or `WaitForEvent` it holds no worker, and any instance may pick it up again.
@@ -113,9 +115,9 @@ A lost lease or a cancellation cancels the active step's context, but never a pe
 | Last event before the marker | After the retry |
 |---|---|
 | Step failed | The step runs again with its full retry policy, even if the workflow had handled the failure, because nothing recorded depends on it. |
-| Result of an ordinary step was too large | The step runs again. |
+| Result of an ordinary step was lost (too large or not encodable) | The step runs again. |
 | At-most-once step with an unknown outcome, or a start without an outcome | Rejected with `*RepeatNotConfirmedError` unless the retry confirms that start; then the step runs again with its full retry policy. |
-| Result of an at-most-once step was too large | The same: the side effect did happen, so repeating it needs confirmation. |
+| Result of an at-most-once step was lost | The same: the side effect did happen, so repeating it needs confirmation. |
 | Step waiting for its next attempt | The policy continues where it stopped, without waiting for the backoff. |
 | Anything else, or an empty journal | Nothing is re-run: recorded events, including earlier failures and unknown outcomes, are replayed, and the workflow continues from the end of the journal. This covers workflow errors, panics, limits, poison pills, mismatches, and cancellation. |
 
@@ -140,7 +142,7 @@ if errors.As(err, &unconfirmed) {
 ## 4. Storage SPI (`storage.Store`)
 
 Core entities:
-- **`Execution`**: Current state, `Queue`, `IdempotencyKey`, `Version` (CAS), `LeaseOwner`, `LeaseToken` (fencing), `LeaseExpiresAt`, `WakeupAt`, `Attempt`, `LastCommitID`, `Input`/`Output`/`Error`.
+- **`Execution`**: Current state, `Queue`, `IdempotencyKey`, `Version` (CAS), `LeaseOwner`, `LeaseToken` (fencing), `LeaseExpiresAt`, `WakeupAt`, `Attempt`, `LastCommitID`, `LastCommitStatus`, `Input`/`Output`/`Error`.
 - **`JournalEvent`**: Append-only log keyed by `(ExecutionID, Seq)` storing `EventType`, `StepKey`, `Payload`, `Error`.
 - **`Signal`**: External event inbox keyed by `ID` (idempotent) with `ExecutionID`, `Name`, `Payload`, `ConsumedSeq`.
 
@@ -163,6 +165,8 @@ Contract rules every backend must follow:
 - **Reads**: `GetExecution`, `LoadJournal`, and `ListUnconsumedSignals` are strongly consistent. Only discovery (`ClaimExecutions`, `RecoverExpired`, `ListExecutions`) may work from stale candidates, and each claim or recovery is still a conditional write.
 - **Identity**: a caller supplies either an execution ID or an idempotency key, never both. Backends call `Execution.WithResolvedIdentity`, which rejects invalid combinations and derives the ID as a SHA-256 over the length-prefixed queue followed by the key.
 - **Commit validation**: backends call `CommitTurnRequest.Validate` first. A `CommitID` is required, `KeepLease` is set exactly when the new status is `running`, and `CountAttempt` is allowed only on a release to `pending` without journal events.
+- **Commit outcome**: backends call `CommitTurnRequest.Resolve` with the current execution, whether an unconsumed signal named `WaitingSignal` exists besides the one this commit consumes, and the time, and write the execution it returns together with the events and the signal consumption. `Resolve` needs the status, version, lease, `Attempt`, `MaxAttempts`, `CancelRequested`, `LastCommitID`, `LastCommitStatus`, and `Error`; the fields it does not get, such as the input, must stay unchanged. The read, the decision, and the write must be atomic with respect to other changes of that execution.
+- **Commit status**: `CommitTurnResult.Status` is the status that the commit wrote, which can differ from the requested one. It is stored as `LastCommitStatus`, so a resend reports the same status even after the execution has moved on.
 - **Commit resend**: only the last applied `CommitID` is recognized, before any lease or version check. Resending a commit that kept the lease returns `ErrStaleLease` unless the execution is still `running` under the same `LeaseToken`. Resending one that released the lease succeeds.
 - **Retry**: backends call `RetryRequest.Validate`, then `RetryRequest.Resolve` with the status and journal, and write the marker it returns together with the new status. The read, the check, and the write must be atomic with respect to other changes of that execution. `Resolve` needs only `Seq`, `Type`, `StepKey`, and `Attempt` of each event, plus the payload of retry markers. A retry ID already in the journal succeeds without changing anything, whatever the status, unless it was applied with a different confirmation.
 - **Attempt**: a commit with journal events resets it to 0. `RecoverExpired` and a release with `CountAttempt` increment it and fail the execution at `MaxAttempts`. A requested cancellation takes precedence.
@@ -221,8 +225,10 @@ Contract rules every backend must follow:
 │   ├── storagetest/   # Conformance test suite + FaultyStore chaos wrapper
 │   ├── memory/        # In-memory backend
 │   └── postgres/      # PostgreSQL backend (schema, migrations, queries)
+├── internal/
+│   └── postgrestest/  # Isolated PostgreSQL schemas for tests
 └── cmd/
-    └── camille/       # CLI: inspect, replay, cancel, retry (and server in v0.2)
+    └── camille/       # Planned for M3: CLI to list, inspect, cancel, retry (and server in v0.2)
 ```
 
 ---
@@ -236,8 +242,8 @@ Contract rules every backend must follow:
 - **Buffered Signal Inbox**: `WaitForEvent` consumes signals FIFO per `(ExecutionID, Name)` even if delivered before the workflow parks, marking `ConsumedSeq` on consumption, with optional timeout returning `ErrTimeout`.
 - **`Version` Primitive**: Temporal-style `Version(ctx, changeID, minSupported, maxSupported) int` recorded in the journal and validated against `[minSupported, maxSupported]` on replay.
 - **Cooperative Cancellation**: `RenewLease` signals cancellation (`ErrExecutionCanceled`) to the Heartbeater, which tells the Runner to cancel the active `Step`'s `context.Context`. A step that still finishes successfully is recorded before the execution becomes `canceled`.
-- **Wakeup & Dependencies**: Configurable worker `PollInterval` plus an in-process wake channel in Embedded mode. Core, SDK, `memory`, `storagetest`, and `durabletest` have zero external dependencies (using `log/slog` and lightweight observability hooks); only `storage/postgres` pulls `jackc/pgx/v5` with `//go:embed` SQL migrations.
-- **CLI & Local Replay**: `camille` CLI connects directly to Postgres via `--dsn`/`CAMILLE_DSN` for `inspect` (`--json`, `--export`), `cancel`, and `retry`, paired with `durabletest.ReplayFromJSON` for local determinism testing against user workflow code.
+- **Wakeup & Dependencies**: Configurable worker `PollInterval` plus an in-process wake channel in Embedded mode. Core, SDK, `memory`, `storagetest`, and `durabletest` have zero external dependencies (using `log/slog` and lightweight observability hooks); only `storage/postgres` (with `//go:embed` SQL migrations) and its test helper `internal/postgrestest` import `jackc/pgx/v5`.
+- **CLI & Local Replay** (CLI planned for M3): `camille` CLI connects directly to Postgres via `--dsn`/`CAMILLE_DSN` for `inspect` (`--json`, `--export`), `cancel`, and `retry`, paired with `durabletest.ReplayFromJSON` for local determinism testing against user workflow code.
 
 ---
 

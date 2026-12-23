@@ -9,7 +9,7 @@ Recording the start of every step was rejected: it nearly doubles storage writes
 When the side effect may have happened, the outcome is recorded as unknown and the retry policy does not apply:
 
 - A start without an outcome, after a crash or a lost **Lease**.
-- Any error returned after the step's context ended, whether through its own timeout, cancellation of the **Execution**, or worker shutdown. The error may only say that the step stopped waiting. A step that still reports success is recorded as completed, or as failed when its result is over the payload limit: that outcome is known too.
+- Any error returned after the step's context ended, whether through its own timeout, cancellation of the **Execution**, or worker shutdown. The error may only say that the step stopped waiting. A step that still reports success is recorded as completed, or as a lost result when that result is over the payload limit or cannot be encoded: that outcome is known too.
 - An error that wraps `context.Canceled`, `context.DeadlineExceeded`, or `ErrOutcomeUnknown`. The first two usually mean that a call inside the step was cut short; the last lets the step declare the doubt itself, for example after a connection reset.
 - A panic, which can happen after the side effect.
 - A shutdown that interrupts the worker right after the start was recorded. The step did not run, but this is treated like any other start without an outcome.
@@ -20,7 +20,9 @@ Every other returned error is a known outcome and follows the retry policy, with
 
 A **Retry** repeats a step only if nothing was recorded after its failure. For an at-most-once step whose outcome is unknown, or that started without any outcome, the store rejects the retry unless it confirms the journal sequence of that start. The confirmation is kept in the retry marker. Naming the start, rather than passing a yes/no flag, keeps a delayed or second retry from approving a later start that nobody has checked.
 
-A step that succeeded but whose result was over the payload limit is treated the same way: the outcome is known, and it is that the side effect happened, so a plain retry must not repeat it.
+A step that succeeded but whose result was lost, because it is over the payload limit or cannot be encoded, is treated the same way: the outcome is known, and it is that the side effect happened, so a plain retry must not repeat it. Both cases are recorded as `step_result_lost`.
+
+An ordinary step with a lost result also fails the **Execution** without applying the retry policy or letting the workflow catch it, since running the same code again would usually repeat the side effect and lose the result again. A plain **Retry** does run it again, as an ordinary step promises no more than at-least-once.
 
 ## Consequences
 
