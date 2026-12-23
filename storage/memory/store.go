@@ -79,6 +79,10 @@ func cloneSignal(s storage.Signal) storage.Signal {
 	return cp
 }
 
+func (s *Store) Probe(ctx context.Context) error {
+	return ctx.Err()
+}
+
 func (s *Store) CreateExecution(ctx context.Context, exec storage.Execution) (storage.Execution, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return storage.Execution{}, false, err

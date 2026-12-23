@@ -44,6 +44,51 @@ func liveWorkerKeepsLeaseAfterOutage(w *world) {
 	}
 }
 
+func liveWorkerKeepsLeaseWhileOnlyReadsSucceed(emptyCallsSucceed bool) func(w *world) {
+	return func(w *world) {
+		step := w.blockingStep()
+		wf := sdk.NewWorkflow("live", func(ctx *sdk.Context, _ struct{}) (string, error) {
+			return sdk.Step(ctx, "work", step.run)
+		})
+		stopWrites := func(observer *worker) *storagetest.Fault {
+			if emptyCallsSucceed {
+				return observer.faults.Fail(storagetest.Target{Method: storagetest.MethodProbe})
+			}
+			return observer.faults.StartWriteOutage()
+		}
+		live, idle, late := w.worker("live"), w.worker("idle"), w.worker("late")
+		sdk.Register(live.engine, wf)
+		live.start()
+		startAs(w, wf, "live-1", struct{}{})
+		w.awaitClosed("the step to start", step.started)
+		sdk.Register(idle.engine, wf)
+		sdk.Register(late.engine, wf)
+		idle.start()
+		time.Sleep(2 * w.ttl)
+
+		liveOutage := live.faults.StartWriteOutage()
+		observerOutages := []*storagetest.Fault{stopWrites(idle), stopWrites(late)}
+		time.Sleep(w.ttl)
+		late.start()
+		time.Sleep(2 * w.ttl)
+		if exec := w.execution("live-1"); exec.LeaseToken != 1 || exec.Status != storage.StatusRunning || exec.LeaseExpiresAt.After(time.Now()) {
+			w.t.Fatalf("expected an expired lease that nobody recovered during the outage, got %s token %d", exec.Status, exec.LeaseToken)
+		}
+		for _, outage := range observerOutages {
+			outage.Release()
+		}
+		time.Sleep(w.ttl / 2)
+		liveOutage.Release()
+
+		time.Sleep(3 * w.ttl)
+		step.release()
+		exec := w.awaitStatus("live-1", storage.StatusCompleted)
+		if exec.LeaseToken != 1 || step.calls.Load() != 1 {
+			w.t.Fatalf("a live worker lost its execution: token %d after %d step runs", exec.LeaseToken, step.calls.Load())
+		}
+	}
+}
+
 func (w *world) claimAsCrashedWorker(workflow string) {
 	w.t.Helper()
 	claimed, err := w.store.ClaimExecutions(context.Background(), "crashed", storage.DefaultQueue, []string{workflow}, w.ttl, 1)

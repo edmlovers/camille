@@ -83,9 +83,7 @@ func (h *heartbeater) renew(ctx context.Context, lease *heldLease, olderThan tim
 		return nil
 	}
 	sentAt := time.Now()
-	_, err := callStorage(ctx, h.storage, h.storage.timing.renewTimeout, func(ctx context.Context) (struct{}, error) {
-		return struct{}{}, h.storage.proto.RenewLease(ctx, lease.executionID, lease.token, h.leaseTTL)
-	})
+	err := h.storage.renew(ctx, lease.executionID, lease.token)
 	if err == nil {
 		lease.extendedSince(sentAt)
 	}
@@ -106,7 +104,7 @@ func (h *heartbeater) keepAlive(lease *heldLease) {
 			delay = timing.renewInterval
 		case mayStillBeRenewed(err):
 			failures++
-			delay = timing.backoffAfter(failures)
+			delay = timing.renewBackoffAfter(failures)
 			lease.logger.Warn("camille: lease renewal failed, retrying", "error", err)
 		default:
 			lease.interrupt(err)
@@ -126,7 +124,7 @@ func (h *heartbeater) confirm(ctx context.Context, lease *heldLease) error {
 		case mayStillBeRenewed(err):
 			failures++
 			lease.logger.Warn("camille: waiting to renew an old lease before running a step", "error", err)
-			if err := pause(ctx, timing.backoffAfter(failures)); err != nil {
+			if err := pause(ctx, timing.renewBackoffAfter(failures)); err != nil {
 				return err
 			}
 		default:

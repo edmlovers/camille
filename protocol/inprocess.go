@@ -91,6 +91,10 @@ func (t *InProcessTransport) StartExecution(ctx context.Context, req StartExecut
 	return exec, created, nil
 }
 
+func (t *InProcessTransport) Probe(ctx context.Context) error {
+	return t.store.Probe(ctx)
+}
+
 func (t *InProcessTransport) ClaimExecutions(ctx context.Context, leaseOwner string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error) {
 	return t.store.ClaimExecutions(ctx, leaseOwner, queue, workflowNames, leaseTTL, limit)
 }

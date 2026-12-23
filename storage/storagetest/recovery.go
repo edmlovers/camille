@@ -3,6 +3,7 @@ package storagetest
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -35,6 +36,36 @@ func runRecoveryCases(t *testing.T, newStore Factory, baseTime time.Time) {
 		}
 		if got := getExecution(t, store, "unknown"); got.Status != storage.StatusPending || got.Version != 1 {
 			t.Fatalf("expected unknown untouched, got status=%s version=%d", got.Status, got.Version)
+		}
+	})
+
+	t.Run("ProbeSucceedsWithoutChangingAnything", func(t *testing.T) {
+		store := newStore(t, NewManualClock(baseTime))
+		createExecution(t, store, storage.Execution{ID: "exec"})
+		held := claimOne(t, store, "w1")
+		var probes sync.WaitGroup
+		for range 8 {
+			probes.Go(func() {
+				if err := store.Probe(ctx); err != nil {
+					t.Errorf("Probe: %v", err)
+				}
+			})
+		}
+		probes.Wait()
+		if got := getExecution(t, store, "exec"); !reflect.DeepEqual(got, held) {
+			t.Fatalf("expected %+v unchanged, got %+v", held, got)
+		}
+		if all, err := store.ListExecutions(ctx, storage.ListExecutionsFilter{}); err != nil || len(all) != 1 {
+			t.Fatalf("expected one execution, got %d err=%v", len(all), err)
+		}
+	})
+
+	t.Run("CanceledProbeProvesNothing", func(t *testing.T) {
+		store := newStore(t, NewManualClock(baseTime))
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		if err := store.Probe(canceled); !storage.IsTransient(err) {
+			t.Fatalf("expected a transient error, got %v", err)
 		}
 	})
 

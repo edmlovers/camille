@@ -8,6 +8,7 @@ import (
 )
 
 type EngineProtocol interface {
+	Probe(ctx context.Context) error
 	StartExecution(ctx context.Context, req StartExecutionRequest) (storage.Execution, bool, error)
 	ClaimExecutions(ctx context.Context, leaseOwner string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error)
 	RecoverExpired(ctx context.Context, queue string, limit int) (int, error)
