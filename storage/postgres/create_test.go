@@ -242,3 +242,14 @@ func TestDefaultClockIsRealTime(t *testing.T) {
 		t.Fatalf("expected the current time, got %s", stored.CreatedAt)
 	}
 }
+
+func TestRepeatedCreateIsAcknowledgedByACommitThatWaitsForReplication(t *testing.T) {
+	pool := postgrestest.NewPool(t)
+	store := postgrestest.NewStoreOn(t, pool, storage.RealClock{})
+	exec := storage.Execution{ID: "exec", WorkflowName: "order"}
+	mustCreate(t, store, exec)
+	if _, created, err := store.CreateExecution(context.Background(), exec); created || err != nil {
+		t.Fatalf("expected the existing execution, got created %t, %v", created, err)
+	}
+	expectStrings(t, queryStrings(t, pool, "SELECT 'locked ' || (xmax <> 0) FROM camille_executions"), "locked true")
+}

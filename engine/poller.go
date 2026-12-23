@@ -93,7 +93,7 @@ func (p *poller) unansweredClaims(ctx context.Context, limit int) ([]claimedExec
 	if limit == 0 {
 		return nil, context.Cause(ctx)
 	}
-	running, err := callStorage(ctx, p.storage, p.storage.timing.callTimeout, func(ctx context.Context) ([]storage.Execution, error) {
+	running, err := callStorage(ctx, p.storage.timing.callTimeout, func(ctx context.Context) ([]storage.Execution, error) {
 		return p.storage.proto.ListExecutions(ctx, storage.ListExecutionsFilter{Queue: p.storage.queue, Status: storage.StatusRunning})
 	})
 	if err != nil {
@@ -107,18 +107,29 @@ func (p *poller) unansweredClaims(ctx context.Context, limit int) ([]claimedExec
 		if len(unanswered) == limit {
 			return unanswered, nil
 		}
-		current, err := callStorage(ctx, p.storage, p.storage.timing.callTimeout, func(ctx context.Context) (storage.Execution, error) {
-			return p.storage.proto.GetExecution(ctx, candidate.ID)
-		})
+		claim, confirmed, err := p.confirmClaim(ctx, candidate)
 		if storage.IsTransient(err) {
 			return unanswered, err
 		}
-		if err == nil && current.Status == storage.StatusRunning && current.LeaseToken == candidate.LeaseToken {
-			unanswered = append(unanswered, claimedExecution{Execution: current})
+		if confirmed {
+			unanswered = append(unanswered, claim)
 		}
 	}
 	p.claimOutcomeUnknown = false
 	return unanswered, nil
+}
+
+func (p *poller) confirmClaim(ctx context.Context, candidate storage.Execution) (claim claimedExecution, confirmed bool, err error) {
+	sentAt := time.Now()
+	err = p.storage.renew(ctx, candidate.ID, candidate.LeaseToken)
+	if err != nil && !errors.Is(err, storage.ErrExecutionCanceled) {
+		return claimedExecution{}, false, err
+	}
+	current, err := callStorage(ctx, p.storage.timing.callTimeout, func(ctx context.Context) (storage.Execution, error) {
+		return p.storage.proto.GetExecution(ctx, candidate.ID)
+	})
+	confirmed = err == nil && current.IsLeasedUnder(candidate.LeaseToken) && current.LeaseOwner == p.storage.leaseOwner
+	return claimedExecution{Execution: current, sentAt: sentAt}, confirmed, err
 }
 
 func (p *poller) forgetLostClaims(ctx context.Context) {
@@ -127,7 +138,7 @@ func (p *poller) forgetLostClaims(ctx context.Context) {
 	}
 	p.nextCleanup = time.Now().Add(p.storage.leaseTTL)
 	for _, exec := range p.held.unsettled() {
-		current, err := callStorage(ctx, p.storage, p.storage.timing.callTimeout, func(ctx context.Context) (storage.Execution, error) {
+		current, err := callStorage(ctx, p.storage.timing.callTimeout, func(ctx context.Context) (storage.Execution, error) {
 			return p.storage.proto.GetExecution(ctx, exec.ID)
 		})
 		if storage.IsTransient(err) {

@@ -53,6 +53,10 @@ func getExecution(ctx context.Context, q querier, execID string) (storage.Execut
 	return queryExecution(ctx, q, "SELECT "+executionColumns+" FROM camille_executions WHERE id = $1", execID)
 }
 
+func acknowledgeExistingExecution(ctx context.Context, tx pgx.Tx, execID string) (storage.Execution, error) {
+	return queryExecution(ctx, tx, "SELECT "+executionColumns+" FROM camille_executions WHERE id = $1 FOR KEY SHARE", execID)
+}
+
 func insertExecutionIfAbsent(ctx context.Context, tx pgx.Tx, exec storage.Execution, now time.Time) (storage.Execution, error) {
 	if exec.Status == "" {
 		exec.Status = storage.StatusPending
@@ -91,7 +95,7 @@ func (s *Store) CreateExecution(ctx context.Context, exec storage.Execution) (st
 				created = err == nil
 				return err
 			}
-			stored, err = getExecution(ctx, tx, exec.ID)
+			stored, err = acknowledgeExistingExecution(ctx, tx, exec.ID)
 			if err == nil {
 				return exec.RequireSameWorkflowAndQueue(stored)
 			}

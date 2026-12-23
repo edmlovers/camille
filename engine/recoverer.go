@@ -12,6 +12,8 @@ type recoverer struct {
 	storage *workerStorage
 	logger  *slog.Logger
 	wake    func()
+
+	nextRecovery time.Time
 }
 
 func (r *recoverer) run(ctx context.Context) {
@@ -34,12 +36,15 @@ func (r *recoverer) run(ctx context.Context) {
 }
 
 func (r *recoverer) advance(ctx context.Context) (time.Duration, error) {
-	interval := r.storage.timing.recoverInterval
-	if r.storage.health.untilSettled() > 0 {
+	timing, health := r.storage.timing, r.storage.health
+	if health.untilProbeIsDue(timing.probeInterval) == 0 {
 		if err := r.storage.probe(ctx); err != nil {
 			return 0, err
 		}
-		return min(interval, r.storage.health.untilSettled()), nil
+	}
+	wait := max(health.untilSettled(), time.Until(r.nextRecovery))
+	if wait > 0 {
+		return min(wait, max(health.untilProbeIsDue(timing.probeInterval), time.Millisecond)), nil
 	}
 	recovered, err := r.storage.recoverExpired(ctx)
 	if err != nil {
@@ -51,5 +56,6 @@ func (r *recoverer) advance(ctx context.Context) (time.Duration, error) {
 	if recovered >= recoverBatchSize {
 		return 0, nil
 	}
-	return interval, nil
+	r.nextRecovery = time.Now().Add(timing.recoverInterval)
+	return health.untilProbeIsDue(timing.probeInterval), nil
 }

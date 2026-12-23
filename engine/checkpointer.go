@@ -49,9 +49,7 @@ func (c *checkpointer) run() {
 }
 
 func (c *checkpointer) persist(req checkpointRequest) {
-	result, err := untilAnswered(c.ctx, c.storage, req.logger, "CommitTurn", func(ctx context.Context) (storage.CommitTurnResult, error) {
-		return c.storage.proto.CommitTurn(ctx, req.commit)
-	})
+	result, err := c.storage.commit(c.ctx, req.logger, req.commit)
 	req.reply <- checkpointReply{result: result, err: err}
 }
 

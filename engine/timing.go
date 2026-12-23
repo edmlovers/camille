@@ -18,23 +18,28 @@ type storageTiming struct {
 	renewTimeout    time.Duration
 	confirmAfter    time.Duration
 	recoverInterval time.Duration
+	probeInterval   time.Duration
+	probeTimeout    time.Duration
 	callTimeout     time.Duration
 	backoff         RetryPolicy
+	renewBackoff    RetryPolicy
 }
 
 func newStorageTiming(leaseTTL time.Duration) storageTiming {
 	third := max(leaseTTL/3, time.Millisecond)
 	sixth := max(leaseTTL/6, time.Millisecond)
+	twelfth := max(leaseTTL/12, time.Millisecond)
+	initial := max(min(initialStorageBackoff, leaseTTL/30), time.Millisecond)
 	return storageTiming{
 		renewInterval:   third,
 		renewTimeout:    third,
 		confirmAfter:    third + third/2,
 		recoverInterval: sixth,
+		probeInterval:   twelfth,
+		probeTimeout:    sixth,
 		callTimeout:     max(third, minStorageCallTimeout),
-		backoff: RetryPolicy{
-			InitialInterval: max(min(initialStorageBackoff, leaseTTL/30), time.Millisecond),
-			MaxInterval:     min(maxStorageBackoff, sixth),
-		},
+		backoff:         RetryPolicy{InitialInterval: initial, MaxInterval: min(maxStorageBackoff, sixth)},
+		renewBackoff:    RetryPolicy{InitialInterval: initial, MaxInterval: min(maxStorageBackoff, twelfth)},
 	}
 }
 
@@ -43,7 +48,14 @@ func (t storageTiming) callTimeoutFor(try int) time.Duration {
 }
 
 func (t storageTiming) backoffAfter(failures int) time.Duration {
-	delay := t.backoff.Backoff(failures)
+	return withJitter(t.backoff.Backoff(failures))
+}
+
+func (t storageTiming) renewBackoffAfter(failures int) time.Duration {
+	return withJitter(t.renewBackoff.Backoff(failures))
+}
+
+func withJitter(delay time.Duration) time.Duration {
 	return delay/2 + rand.N(delay/2+1)
 }
 
