@@ -97,7 +97,7 @@ The Poller reserves Runner slots before claiming, up to `MaxConcurrency`. Each e
 
 `Engine.ProcessOnce` runs one round without these loops: recover, claim, and run the claimed turns. It uses the same call timeouts and a `LeaseOwner` that is unique per call. As a deliberate exception it recovers expired leases without the startup wait, because `durabletest` relies on recovery happening as soon as the virtual clock moves (ADR-0005). A claim whose response it loses is left to lease expiry.
 
-The Heartbeater counts a lease's age from when the claim or the last accepted extension was sent, on this process's monotonic clock, so a slow claim response brings the first renewal forward. A claim found again after a lost response has an unknown age and is renewed at once. Before a step runs, a lease older than half its TTL is renewed first, and the step waits for the store's answer, however long that takes. The local clock only decides when to ask, never that the lease is lost. A claim answered quickly costs no extra write.
+The Heartbeater counts a lease's age from when the claim or the last accepted extension was sent, on this process's monotonic clock, so a slow claim response brings the first renewal forward. A claim found again after a lost response has an unknown age and is renewed before it is used. Before a step runs, a lease older than half its TTL is renewed first, and the step waits for the store's answer, however long that takes. The local clock only decides when to ask, never that the lease is lost. A claim answered quickly costs no extra write.
 
 A lost lease or a cancellation cancels the active step's context, but never a pending commit: only the store's answer settles it. The Recoverer counts any definite answer from the store as a successful call. While waiting, it probes with a read of its own, so an idle or fully occupied worker still notices an outage.
 
@@ -278,8 +278,9 @@ Contract rules every backend must follow:
 | **Storage recovers and every lease looks expired** | After startup or a gap longer than `leaseTTL / 3` without a successful storage call, a Recoverer waits one `leaseTTL`, so live workers renew first. |
 | **Write can never succeed** (e.g. oversized payload) | The store returns a permanent error, and the execution transitions to `failed` with it instead of retrying forever. If the store also rejects the error text, a fixed text is recorded; if it rejects that too, the worker lets go and lease expiry decides. |
 | **Commit applied but response lost** | The retry carries the same `CommitID`, and the store reports success. |
-| **Claim applied but response lost** | Each worker run claims under a unique `LeaseOwner`. After a claim with an unknown outcome, the Poller looks up the running executions it owns and runs them before claiming more, so no `Attempt` is spent. A claim that takes effect only after that lookup is recovered through lease expiry. |
-| **Storage node lost** | The backend fails over without losing acknowledged commits; PostgreSQL requires synchronous replication. |
+| **Claim applied but response lost** | Each worker run claims under a unique `LeaseOwner`. After a claim with an unknown outcome, the Poller looks up the running executions it owns, renews each lease, confirms that it is still the owner, and runs them before claiming more, so no `Attempt` is spent. The token alone would not be enough: a failover can drop an unacknowledged claim, and another worker then receives the same token. A claim that takes effect only after that lookup is recovered through lease expiry. |
+| **Storage node lost** | The backend fails over without losing acknowledged commits; PostgreSQL requires synchronous replication (see `docs/postgres-ha.md`). |
+| **Storage answers reads but cannot commit** for longer than `leaseTTL` (a PostgreSQL primary without its synchronous standby) | Known defect: a Recoverer takes the successful reads for a healthy store and can revoke leases that live workers could not renew. Nothing acknowledged is lost, but ordinary steps can re-run and an interrupted at-most-once step ends with an unknown outcome. |
 | **Crash with step outcome unknown** | The step re-runs, unless it is at-most-once. In that case the next worker records the outcome as unknown and the step returns an `OutcomeUnknownError` (ADR-0007). |
 | **Lease lost between an at-most-once start and the step** | The stalled worker can still run the step after another worker has recorded its outcome as unknown. The step runs once at most, but the workflow may already have acted on the unknown outcome (ADR-0007). |
 | **Start, signal, or retry during an outage** | Up to 6 tries within 10 s, or until the caller's context ends, then an error to the caller, who can resend safely with the same idempotency key, execution ID, signal ID, or retry ID. A generated ID is fixed before the first try, but the caller does not learn it, so a caller that wants to resend must supply its own. |
@@ -302,7 +303,8 @@ Contract rules every backend must follow:
    - Per call, the order is: outage, holds and delays, outage again, scripted failure, chaos failure, inner call, dropped response. An outage uses up neither scripted faults nor chaos draws.
    - Seeded chaos is reproducible per `(method, ExecutionID)`: the nth such call admitted outside an outage gets the same fault for the same seed, however calls to different executions interleave. Calls without an `ExecutionID` (`ClaimExecutions`, `RecoverExpired`, `ListExecutions`) share one sequence per method. Which concurrent caller makes the nth call, how many calls are made, and the overall order are not reproducible, and tests must use fixed execution IDs or idempotency keys.
 3. **`durabletest/chaostest` Scenarios**: End-to-end worker scenarios (outages, dropped responses, partitions, clock skew, mixed versions, shutdown, seeded chaos) that run against any backend. `RunAtMostOnce`, also part of `Run`, counts the real side effects of at-most-once steps under the same faults. They read real time, which `testing/synctest` makes instant for `memory`. Against `postgres` they run in real time with a short lease TTL, a separate pool per worker, and an SQL audit of each test's schema afterwards. `storage/postgres` adds what only a real database shows: connections terminated before and inside `COMMIT`, responses lost after `COMMIT`, and several workers finishing many workflows under both.
-4. **`durabletest` Virtual Clock**: Allows testing hours-long sleeps and timeouts in milliseconds.
+4. **`storage/postgres/failovertest`**: Kills a real PostgreSQL primary in Docker under load, promotes its synchronous standby, and compares the database with the acknowledgements that the workers received. A control run with asynchronous replication must lose data. It runs only when `CAMILLE_FAILOVER` is `short` or `full`; results are in `docs/evidence/postgres-failover.md`.
+5. **`durabletest` Virtual Clock**: Allows testing hours-long sleeps and timeouts in milliseconds.
 
 ---
 
@@ -318,7 +320,7 @@ Contract rules every backend must follow:
 │   ├── store.go       # Storage SPI & domain types
 │   ├── storagetest/   # Conformance test suite + FaultyStore chaos wrapper
 │   ├── memory/        # In-memory backend
-│   └── postgres/      # PostgreSQL backend (schema, migrations, queries)
+│   └── postgres/      # PostgreSQL backend (schema, migrations, queries); failovertest/ holds the Docker failover suite
 ├── internal/
 │   └── postgrestest/  # Isolated PostgreSQL schemas for tests
 └── cmd/
