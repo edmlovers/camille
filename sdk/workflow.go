@@ -10,10 +10,13 @@ import (
 )
 
 type (
-	RetryPolicy         = engine.RetryPolicy
-	DeterminismError    = engine.DeterminismError
-	StepError           = engine.StepError
-	OutcomeUnknownError = engine.OutcomeUnknownError
+	RetryPolicy      = engine.RetryPolicy
+	DeterminismError = engine.DeterminismError
+	StepError        = engine.StepError
+
+	OutcomeUnknownError  = engine.OutcomeUnknownError
+	PayloadTooLargeError = engine.PayloadTooLargeError
+	JournalTooLongError  = engine.JournalTooLongError
 )
 
 var (

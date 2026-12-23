@@ -378,3 +378,38 @@ func TestReplayOfStepStarts(t *testing.T) {
 		})
 	}
 }
+
+func TestCrashOnLastExecutionAttemptFailsBeforeWorkflowSeesUnknownOutcome(t *testing.T) {
+	h := durabletest.New(t)
+	calls, handled := 0, 0
+	wf := sdk.NewWorkflow("pay", func(ctx *sdk.Context, _ struct{}) (string, error) {
+		_, err := sdk.Step(ctx, "charge", func(context.Context) (string, error) {
+			calls++
+			runtime.Goexit()
+			return "", nil
+		}, sdk.WithAtMostOnce())
+		if errors.Is(err, sdk.ErrOutcomeUnknown) {
+			handled++
+			return "handled", nil
+		}
+		return "", err
+	})
+	durabletest.Register(h, wf)
+	handle := durabletest.Start(h, wf, struct{}{}, sdk.WithMaxAttempts(1))
+	h.Drain()
+	h.Advance(crashRecovery)
+	exec, err := handle.Get(context.Background())
+	if err != nil || exec.Status != storage.StatusFailed || !strings.Contains(exec.Error, "max execution attempts (1)") || handled != 0 {
+		t.Fatalf("expected the crash to exhaust the only attempt, got %s (%s) handled=%d err=%v", exec.Status, exec.Error, handled, err)
+	}
+	expectEvents(t, h, handle.ID, storage.EventStepStarted)
+
+	if err := h.Client.Retry(context.Background(), handle.ID); err != nil {
+		t.Fatalf("Retry: %v", err)
+	}
+	h.Drain()
+	if out, err := handle.Result(context.Background()); err != nil || out != "handled" || handled != 1 || calls != 1 {
+		t.Fatalf("expected the retry to surface the unknown outcome without a second run, got %q handled=%d calls=%d err=%v", out, handled, calls, err)
+	}
+	expectEvents(t, h, handle.ID, storage.EventStepStarted, storage.EventRetryMarker, storage.EventStepOutcomeUnknown)
+}

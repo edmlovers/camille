@@ -19,7 +19,15 @@ Camille is designed for executions that finish **within one day**, including tim
 | Journal events per execution | 10,000 (warning from 5,000) | Execution transitions to `failed` |
 | Each input, output, step result, or signal payload | 256 KB | Start and signal calls return an error; a step result or output fails the execution |
 
-Defaults are configurable starting points, not measured values. The payload limit keeps workflows portable to DynamoDB, whose items are capped at 400 KB. Store larger data elsewhere and pass a reference.
+Defaults are configurable starting points, not measured values: set `engine.Config.Limits` for workers and `sdk.WithMaxPayloadBytes` for clients (`sdk.NewClientFromEngine` copies the engine's limit). Zero and negative values mean the default; no limit can be turned off. The payload limit keeps workflows portable to DynamoDB, whose items are capped at 400 KB, and protects the database from payloads large enough to crash it. Store larger data elsewhere and pass a reference.
+
+Reaching a limit exactly is allowed; only going over it has consequences:
+
+- **Payload** (256 KB = 262,144 bytes) is measured after encoding, before anything is sent to the store. `Start` and `Signal` return `*PayloadTooLargeError`. An oversized step result, at-most-once or not, is recorded as a failed step without its data, so the step never runs again, even after a manual retry, and the workflow code cannot catch the failure. An oversized output is not recorded, so a retry under a higher limit can complete. Data already accepted by the store is never checked again, so lowering the limit does not break existing executions.
+- **Journal**: a primitive starts only if all the events it can need fit (two for `Sleep` and `WaitForEvent`, one for each step attempt and `Version`, but two for each attempt of an at-most-once step: its start and its outcome); otherwise the execution fails before the step runs. The failure is stored on the execution and needs no journal event, so retrying under a higher limit continues where it stopped. Each manual retry adds one marker event, even to a full journal. If markers or a lowered limit leave no room for the unknown outcome of a started at-most-once step, the execution fails with the limit error and the step still never runs again; a retry under a higher limit records the outcome. Warnings start at `WarnJournalEvents` (by default half the limit) and repeat at every fifth of the remaining distance.
+- **Duration** is measured from `CreatedAt` when a worker makes progress on the execution, and logged about once per elapsed `WarnDuration`.
+
+Error text is not a payload: beyond 16 KB it is cut at a character boundary and marked `[truncated from N bytes]`.
 
 Finished executions are deleted after 7 days, or 30 days when `failed`; both are configurable and can be turned off. Deleting an execution also frees its idempotency key, so reusing that key afterwards creates a new execution.
 

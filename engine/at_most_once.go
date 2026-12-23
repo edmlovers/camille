@@ -18,6 +18,13 @@ const (
 	detailStartFollowedByOthers = "a recorded step start must be followed by the outcome of that step"
 )
 
+func (o StepOptions) eventsPerAttempt() int {
+	if o.AtMostOnce {
+		return 2
+	}
+	return 1
+}
+
 type stepPanic struct {
 	value any
 }
@@ -82,7 +89,7 @@ func (w *WorkflowContext) containPanic(stepKey string, fn func(context.Context) 
 	return func(ctx context.Context) (payload []byte, err error) {
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				w.logger.Error("camille: an at-most-once step panicked", "step", stepKey, "panic", recovered, "stack", string(debug.Stack()))
+				w.logger.Error("camille: an at-most-once step panicked", "step", stepKey, "panic", recordableText(fmt.Sprint(recovered)), "stack", string(debug.Stack()))
 				payload, err = nil, &stepPanic{value: recovered}
 			}
 		}()

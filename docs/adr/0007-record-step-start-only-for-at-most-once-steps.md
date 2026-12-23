@@ -9,7 +9,7 @@ Recording the start of every step was rejected: it nearly doubles storage writes
 When the side effect may have happened, the outcome is recorded as unknown and the retry policy does not apply:
 
 - A start without an outcome, after a crash or a lost **Lease**.
-- Any error returned after the step's context ended, whether through its own timeout, cancellation of the **Execution**, or worker shutdown. The error may only say that the step stopped waiting. A step that still reports success is recorded as completed.
+- Any error returned after the step's context ended, whether through its own timeout, cancellation of the **Execution**, or worker shutdown. The error may only say that the step stopped waiting. A step that still reports success is recorded as completed, or as failed when its result is over the payload limit: that outcome is known too.
 - An error that wraps `context.Canceled`, `context.DeadlineExceeded`, or `ErrOutcomeUnknown`. The first two usually mean that a call inside the step was cut short; the last lets the step declare the doubt itself, for example after a connection reset.
 - A panic, which can happen after the side effect.
 - A shutdown that interrupts the worker right after the start was recorded. The step did not run, but this is treated like any other start without an outcome.
