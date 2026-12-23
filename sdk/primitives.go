@@ -64,12 +64,12 @@ func Sleep(ctx *Context, d time.Duration) {
 type WaitOption func(*waitConfig)
 
 type waitConfig struct {
-	timeout time.Duration
+	timeout *time.Duration
 }
 
 func WithWaitTimeout(d time.Duration) WaitOption {
 	return func(c *waitConfig) {
-		c.timeout = d
+		c.timeout = &d
 	}
 }
 

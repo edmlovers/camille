@@ -257,12 +257,12 @@ func (w *WorkflowContext) sleep(d time.Duration) {
 	})
 }
 
-func (w *WorkflowContext) WaitForEvent(signalName string, timeout time.Duration) (payload []byte, err error) {
+func (w *WorkflowContext) WaitForEvent(signalName string, timeout *time.Duration) (payload []byte, err error) {
 	w.perform(fmt.Sprintf("WaitForEvent %q", signalName), func() { payload, err = w.waitForEvent(signalName, timeout) })
 	return payload, err
 }
 
-func (w *WorkflowContext) waitForEvent(signalName string, timeout time.Duration) ([]byte, error) {
+func (w *WorkflowContext) waitForEvent(signalName string, timeout *time.Duration) ([]byte, error) {
 	if signalName == "" {
 		panic(abortDeterminism{err: &DeterminismError{
 			ExecutionID: w.exec.ID,
@@ -329,8 +329,8 @@ func (w *WorkflowContext) waitForEvent(signalName string, timeout time.Duration)
 	w.requireJournalRoom(fmt.Sprintf("wait for signal %q", signalName), 2)
 
 	waiting := w.newEvent(storage.EventWaitSignal, signalName)
-	if timeout > 0 {
-		deadline := waiting.CreatedAt.Add(timeout)
+	if timeout != nil {
+		deadline := waiting.CreatedAt.Add(max(*timeout, 0))
 		waiting.WakeupAt = &deadline
 	}
 
@@ -340,6 +340,10 @@ func (w *WorkflowContext) waitForEvent(signalName string, timeout time.Duration)
 		received.Payload = sigs[0].Payload
 		w.checkpoint([]storage.JournalEvent{waiting, received}, &storage.SignalConsumption{ID: sigs[0].ID, Seq: received.Seq})
 		return sigs[0].Payload, nil
+	}
+	if timeout != nil && *timeout <= 0 {
+		w.record(waiting, followedBy(waiting, storage.EventSignalTimedOut))
+		return nil, ErrTimeout
 	}
 	panic(suspendWait{
 		events:        []storage.JournalEvent{waiting},
