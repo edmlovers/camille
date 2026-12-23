@@ -43,6 +43,7 @@ func (w *WorkflowContext) runStep(stepKey string, fn func(context.Context) ([]by
 			Detail:      "stepKey must not be empty",
 		}})
 	}
+	w.requireValidName(storage.NameStepKey, stepKey)
 
 	recorded := w.replayStep(stepKey, opts)
 	if recorded.settled {

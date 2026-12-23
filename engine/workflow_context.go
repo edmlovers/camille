@@ -74,6 +74,12 @@ func (w *WorkflowContext) requireJournalRoom(operation string, events int) {
 	}
 }
 
+func (w *WorkflowContext) requireValidName(kind storage.NameKind, name string) {
+	if err := storage.ValidateName(kind, name); err != nil {
+		panic(uncatchableFailure{err: err})
+	}
+}
+
 func (w *WorkflowContext) recordedEvent() (storage.JournalEvent, bool) {
 	for w.cursor < len(w.journal) && w.journal[w.cursor].Type == storage.EventRetryMarker {
 		w.cursor++
@@ -265,6 +271,7 @@ func (w *WorkflowContext) waitForEvent(signalName string, timeout time.Duration)
 			Detail:      "signalName must not be empty",
 		}})
 	}
+	w.requireValidName(storage.NameSignal, signalName)
 
 	if ev, found := w.recordedEvent(); found {
 		if ev.Type != storage.EventWaitSignal || ev.StepKey != signalName {
@@ -356,6 +363,7 @@ func (w *WorkflowContext) version(changeID string, minSupported, maxSupported in
 			Detail:      fmt.Sprintf("invalid version range [%d, %d]", minSupported, maxSupported),
 		}})
 	}
+	w.requireValidName(storage.NameChangeID, changeID)
 
 	if ev, found := w.recordedEvent(); found {
 		if ev.Type != storage.EventVersionMarker || ev.StepKey != changeID {

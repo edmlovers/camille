@@ -69,6 +69,9 @@ func (w *worker) stop(settled <-chan struct{}, grace time.Duration) (abandoned b
 }
 
 func (e *Engine) Run(ctx context.Context) error {
+	if err := e.validateNames(); err != nil {
+		return err
+	}
 	w := e.newWorker(ctx)
 	slots := make(chan struct{}, e.cfg.MaxConcurrency)
 	for range e.cfg.MaxConcurrency {
@@ -124,6 +127,9 @@ func (w *worker) recoverAndClaim(ctx context.Context, workflows []string, limit 
 func (e *Engine) ProcessOnce(ctx context.Context, limit int) (int, error) {
 	if limit <= 0 {
 		limit = e.cfg.MaxConcurrency
+	}
+	if err := e.validateNames(); err != nil {
+		return 0, err
 	}
 	w := e.newWorker(ctx)
 	settled := make(chan struct{})

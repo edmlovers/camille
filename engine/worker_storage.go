@@ -55,10 +55,14 @@ type workerStorage struct {
 	timing     storageTiming
 }
 
+func (c Config) newLeaseOwner() string {
+	return c.WorkerID + "-" + rand.Text()
+}
+
 func newWorkerStorage(proto protocol.EngineProtocol, cfg Config) *workerStorage {
 	return &workerStorage{
 		proto:      proto,
-		leaseOwner: cfg.WorkerID + "-" + rand.Text(),
+		leaseOwner: cfg.newLeaseOwner(),
 		queue:      cfg.Queue,
 		leaseTTL:   cfg.LeaseTTL,
 		health:     &storageHealth{gapLimit: cfg.LeaseTTL / 3, settleTime: cfg.LeaseTTL},

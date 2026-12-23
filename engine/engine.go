@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"fmt"
 	"log/slog"
 	"maps"
 	"slices"
@@ -127,6 +128,13 @@ func (e *Engine) lookup(name string) (WorkflowFunc, bool) {
 	defer e.mu.RUnlock()
 	fn, ok := e.workflows[name]
 	return fn, ok
+}
+
+func (e *Engine) validateNames() error {
+	if err := storage.ValidateClaim(e.cfg.newLeaseOwner(), e.cfg.Queue, e.registeredNames()); err != nil {
+		return fmt.Errorf("camille: this worker cannot run: %w", err)
+	}
+	return nil
 }
 
 func (e *Engine) registeredNames() []string {
