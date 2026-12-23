@@ -1,6 +1,10 @@
 package engine
 
-import "github.com/edmlovers/camille/storage"
+import (
+	"slices"
+
+	"github.com/edmlovers/camille/storage"
+)
 
 type recordedStep struct {
 	settled   bool
@@ -8,10 +12,14 @@ type recordedStep struct {
 	err       error
 	attempt   int
 	openStart bool
+	resumed   bool
 }
 
 func (w *WorkflowContext) replayStep(stepKey string, opts StepOptions) recordedStep {
-	attempt := 0
+	if !opts.AtMostOnce {
+		w.passHandledFailure()
+	}
+	attempt, resumed := 0, false
 	for {
 		var start storage.JournalEvent
 		if opts.AtMostOnce {
@@ -19,7 +27,7 @@ func (w *WorkflowContext) replayStep(stepKey string, opts StepOptions) recordedS
 		}
 		if start.Seq > 0 {
 			if _, confirmed := w.passRetryMarkers(start.Seq); confirmed {
-				attempt = 0
+				attempt, resumed = 0, true
 				continue
 			}
 			w.requireOutcomeAfterStart(stepKey)
@@ -30,7 +38,7 @@ func (w *WorkflowContext) replayStep(stepKey string, opts StepOptions) recordedS
 			if start.Seq > 0 {
 				return recordedStep{attempt: start.Attempt, openStart: true}
 			}
-			return recordedStep{attempt: attempt}
+			return recordedStep{attempt: attempt, resumed: resumed}
 		}
 		w.requireStepEvent(ev, stepKey)
 		w.cursor++
@@ -38,17 +46,35 @@ func (w *WorkflowContext) replayStep(stepKey string, opts StepOptions) recordedS
 			return recordedStep{settled: true, payload: ev.Payload}
 		}
 		if ev.Type == storage.EventStepRetryScheduled {
-			attempt = ev.Attempt
+			attempt, resumed = ev.Attempt, true
 			continue
 		}
 
 		retried, confirmed := w.passRetryMarkers(start.Seq)
 		if confirmed || retried && !(start.Seq > 0 && ev.Type.RepeatNeedsConfirmation()) {
-			attempt = 0
+			attempt, resumed = 0, true
 			continue
 		}
 		return recordedStep{settled: true, err: recordedStepError(ev)}
 	}
+}
+
+func (w *WorkflowContext) passHandledFailure() {
+	if ev, found := w.recordedEvent(); found && ev.Type == storage.EventFailureHandled {
+		w.cursor++
+	}
+}
+
+func (w *WorkflowContext) failureLeftBehind(current recordedStep, opts StepOptions) (failure storage.JournalEvent, found bool) {
+	if opts.AtMostOnce || current.resumed {
+		return storage.JournalEvent{}, false
+	}
+	for _, ev := range slices.Backward(w.journal) {
+		if ev.Type != storage.EventRetryMarker {
+			return ev, ev.Type == storage.EventStepFailed || ev.Type == storage.EventStepOutcomeUnknown
+		}
+	}
+	return storage.JournalEvent{}, false
 }
 
 func recordedStepError(outcome storage.JournalEvent) error {

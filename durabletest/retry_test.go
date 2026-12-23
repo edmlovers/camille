@@ -261,7 +261,8 @@ func TestOnlyTheLastOfRepeatedFailuresIsRerun(t *testing.T) {
 	if out, err := handle.Result(context.Background()); err != nil || out != 4 || calls != 4 {
 		t.Fatalf("expected one more call, got %d after %d calls err=%v", out, calls, err)
 	}
-	expectEvents(t, h, handle.ID, storage.EventStepFailed, storage.EventStepFailed, storage.EventStepFailed, storage.EventRetryMarker, storage.EventStepCompleted)
+	expectEvents(t, h, handle.ID, storage.EventStepFailed, storage.EventFailureHandled, storage.EventStepFailed, storage.EventFailureHandled, storage.EventStepFailed,
+		storage.EventRetryMarker, storage.EventStepCompleted)
 	expectSameReplay(t, h, wf, handle.ID)
 }
 

@@ -64,6 +64,7 @@ const (
 	EventStepOutcomeUnknown EventType = "step_outcome_unknown"
 	EventStepResultLost     EventType = "step_result_lost"
 	EventStepMisused        EventType = "step_misused"
+	EventFailureHandled     EventType = "step_failure_handled"
 	EventSleepScheduled     EventType = "sleep_scheduled"
 	EventSleepCompleted     EventType = "sleep_completed"
 	EventWaitSignal         EventType = "wait_signal_scheduled"

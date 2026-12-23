@@ -62,7 +62,16 @@ func (w *WorkflowContext) runStep(stepKey string, fn func(context.Context) ([]by
 	if w.turn.isDraining() {
 		panic(interrupted{cause: errShutdown})
 	}
-	w.requireJournalRoom(fmt.Sprintf("step %q", stepKey), opts.eventsPerAttempt())
+	handled, movesPastFailure := w.failureLeftBehind(recorded, opts)
+	needed := opts.eventsPerAttempt()
+	if movesPastFailure {
+		needed++
+	}
+	w.requireJournalRoom(fmt.Sprintf("step %q", stepKey), needed)
+	if movesPastFailure {
+		w.record(w.newStepEvent(storage.EventFailureHandled, handled.StepKey, handled.Attempt))
+		w.stopIfInterrupted()
+	}
 
 	attempt := recorded.attempt + 1
 	if opts.AtMostOnce {
