@@ -16,6 +16,7 @@ type (
 	StepError        = engine.StepError
 
 	OutcomeUnknownError  = engine.OutcomeUnknownError
+	ResultLostError      = engine.ResultLostError
 	PayloadTooLargeError = engine.PayloadTooLargeError
 	JournalTooLongError  = engine.JournalTooLongError
 

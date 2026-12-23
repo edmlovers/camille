@@ -84,7 +84,7 @@ func expectConsistentDatabase(t *testing.T, pool *pgxpool.Pool) {
 				SELECT execution_id, step_key, type,
 					count(*) FILTER (WHERE type = 'execution_retried') OVER (PARTITION BY execution_id ORDER BY seq) AS retries
 				FROM camille_journal_events) AS numbered
-			WHERE type IN ('step_completed', 'step_failed', 'step_outcome_unknown', 'step_result_too_large')
+			WHERE type IN ('step_completed', 'step_failed', 'step_outcome_unknown', 'step_result_lost')
 			GROUP BY execution_id, step_key, retries HAVING count(*) > 1`,
 		"at-most-once attempts started more than once": `
 			SELECT s.execution_id || '/' || s.step_key || '/' || s.attempt FROM camille_journal_events s

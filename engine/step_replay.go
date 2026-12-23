@@ -43,7 +43,7 @@ func (w *WorkflowContext) replayStep(stepKey string, opts StepOptions) recordedS
 		}
 
 		retried, confirmed := w.passRetryMarkers(start.Seq)
-		if confirmed || retried && !needsConfirmation(ev, opts) {
+		if confirmed || retried && !(start.Seq > 0 && ev.Type.RepeatNeedsConfirmation()) {
 			attempt = 0
 			continue
 		}
@@ -51,14 +51,10 @@ func (w *WorkflowContext) replayStep(stepKey string, opts StepOptions) recordedS
 	}
 }
 
-func needsConfirmation(outcome storage.JournalEvent, opts StepOptions) bool {
-	return outcome.Type == storage.EventStepOutcomeUnknown || opts.AtMostOnce && outcome.Type == storage.EventStepResultTooLarge
-}
-
 func recordedStepError(outcome storage.JournalEvent) error {
 	switch outcome.Type {
-	case storage.EventStepResultTooLarge:
-		panic(limitExceeded{err: recordedOversizedResult(outcome)})
+	case storage.EventStepResultLost:
+		panic(uncatchableFailure{err: recordedResultLoss(outcome)})
 	case storage.EventStepOutcomeUnknown:
 		return &OutcomeUnknownError{StepKey: outcome.StepKey, Attempt: outcome.Attempt, Reason: outcome.Error}
 	default:
@@ -93,7 +89,7 @@ func (w *WorkflowContext) replayStepStart(stepKey string) storage.JournalEvent {
 
 func isStepOutcome(kind storage.EventType) bool {
 	switch kind {
-	case storage.EventStepCompleted, storage.EventStepFailed, storage.EventStepRetryScheduled, storage.EventStepOutcomeUnknown, storage.EventStepResultTooLarge:
+	case storage.EventStepCompleted, storage.EventStepFailed, storage.EventStepRetryScheduled, storage.EventStepOutcomeUnknown, storage.EventStepResultLost:
 		return true
 	default:
 		return false
@@ -115,7 +111,7 @@ func (w *WorkflowContext) requireStepEvent(ev storage.JournalEvent, stepKey stri
 		detail = detailStepNotAtMostOnce
 	}
 	actual := storage.EventStepCompleted
-	if ev.Type == storage.EventStepFailed || ev.Type == storage.EventStepOutcomeUnknown || ev.Type == storage.EventStepResultTooLarge {
+	if ev.Type == storage.EventStepFailed || ev.Type == storage.EventStepOutcomeUnknown || ev.Type == storage.EventStepResultLost {
 		actual = ev.Type
 	}
 	w.abortMismatch(ev, actual, stepKey, detail)

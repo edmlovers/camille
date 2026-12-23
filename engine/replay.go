@@ -41,7 +41,7 @@ func Replay(ctx context.Context, execID string, wf WorkflowFunc, input []byte, j
 				err = nil
 			case abortDeterminism:
 				err = v.err
-			case limitExceeded:
+			case uncatchableFailure:
 				res = ReplayResult{Completed: true, WorkflowErr: v.err}
 			default:
 				err = fmt.Errorf("camille: unexpected panic during replay: %v", r)

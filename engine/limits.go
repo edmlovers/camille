@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"encoding/json"
 	"fmt"
 	"time"
 
@@ -99,20 +98,4 @@ func (l Limits) journalWarningLevel(events int64) int64 {
 
 func (l Limits) durationWarningLevel(age time.Duration) int64 {
 	return int64(max(age-1, 0) / l.WarnDuration)
-}
-
-type oversizedResult struct {
-	Size  int `json:"size"`
-	Limit int `json:"limit"`
-}
-
-func encodeOversizedResult(err *PayloadTooLargeError) []byte {
-	encoded, _ := json.Marshal(oversizedResult{Size: err.Size, Limit: err.Limit})
-	return encoded
-}
-
-func recordedOversizedResult(rejection storage.JournalEvent) *PayloadTooLargeError {
-	var recorded oversizedResult
-	_ = json.Unmarshal(rejection.Payload, &recorded)
-	return &PayloadTooLargeError{Kind: PayloadStepResult, Name: rejection.StepKey, Size: recorded.Size, Limit: recorded.Limit}
 }

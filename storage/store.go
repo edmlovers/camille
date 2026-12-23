@@ -62,7 +62,7 @@ const (
 	EventStepRetryScheduled EventType = "step_retry_scheduled"
 	EventStepStarted        EventType = "step_started"
 	EventStepOutcomeUnknown EventType = "step_outcome_unknown"
-	EventStepResultTooLarge EventType = "step_result_too_large"
+	EventStepResultLost     EventType = "step_result_lost"
 	EventSleepScheduled     EventType = "sleep_scheduled"
 	EventSleepCompleted     EventType = "sleep_completed"
 	EventWaitSignal         EventType = "wait_signal_scheduled"

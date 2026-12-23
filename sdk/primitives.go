@@ -44,7 +44,7 @@ func Step[T any](ctx *Context, stepKey string, fn func(context.Context) (T, erro
 		}
 		data, merr := ctx.wctx.Codec().Marshal(val)
 		if merr != nil {
-			return nil, NonRetryable(fmt.Errorf("camille: marshal step %q output: %w", stepKey, merr))
+			return nil, engine.UnencodableResult(merr)
 		}
 		return data, nil
 	}, cfg)

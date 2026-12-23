@@ -33,30 +33,12 @@ func (p *stepPanic) Error() string {
 	return fmt.Sprintf("the step panicked: %v", p.value)
 }
 
-func (w *WorkflowContext) recordStepStart(stepKey string, attempt int) {
-	w.checkpoint([]storage.JournalEvent{{
-		ExecutionID: w.exec.ID,
-		Seq:         w.nextSeq(),
-		Type:        storage.EventStepStarted,
-		StepKey:     stepKey,
-		Attempt:     attempt,
-		CreatedAt:   w.clock.Now(),
-	}}, nil)
-}
-
 func (w *WorkflowContext) recordOutcomeUnknown(stepKey string, attempt int, reason string) error {
-	reason = recordableText(reason)
-	w.checkpoint([]storage.JournalEvent{{
-		ExecutionID: w.exec.ID,
-		Seq:         w.nextSeq(),
-		Type:        storage.EventStepOutcomeUnknown,
-		StepKey:     stepKey,
-		Attempt:     attempt,
-		Error:       reason,
-		CreatedAt:   w.clock.Now(),
-	}}, nil)
-	w.logger.Error("camille: the outcome of an at-most-once step is unknown, it will not run again", "step", stepKey, "attempt", attempt, "reason", reason)
-	return &OutcomeUnknownError{StepKey: stepKey, Attempt: attempt, Reason: reason}
+	ev := w.newStepEvent(storage.EventStepOutcomeUnknown, stepKey, attempt)
+	ev.Error = recordableText(reason)
+	w.record(ev)
+	w.logger.Error("camille: the outcome of an at-most-once step is unknown, it will not run again", "step", stepKey, "attempt", attempt, "reason", ev.Error)
+	return recordedStepError(ev)
 }
 
 func (w *WorkflowContext) containPanic(stepKey string, fn func(context.Context) ([]byte, error)) func(context.Context) ([]byte, error) {
@@ -71,11 +53,11 @@ func (w *WorkflowContext) containPanic(stepKey string, fn func(context.Context) 
 	}
 }
 
-func leavesOutcomeUnknown(stepCtx context.Context, err error) bool {
+func (o stepOutcome) isUnknown() bool {
 	var panicked *stepPanic
-	return stepCtx.Err() != nil ||
-		errors.As(err, &panicked) ||
-		errors.Is(err, ErrOutcomeUnknown) ||
-		errors.Is(err, context.Canceled) ||
-		errors.Is(err, context.DeadlineExceeded)
+	return o.contextEnded ||
+		errors.As(o.err, &panicked) ||
+		errors.Is(o.err, ErrOutcomeUnknown) ||
+		errors.Is(o.err, context.Canceled) ||
+		errors.Is(o.err, context.DeadlineExceeded)
 }

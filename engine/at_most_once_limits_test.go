@@ -82,7 +82,7 @@ func TestOversizedAtMostOnceResultIsAKnownFailure(t *testing.T) {
 				if n, err := eng.ProcessOnce(ctx, 1); n != 1 || err != nil {
 					t.Fatalf("ProcessOnce: n=%d err=%v", n, err)
 				}
-				expectJournalTypes(t, h, handle.ID, storage.EventStepStarted, storage.EventStepResultTooLarge)
+				expectJournalTypes(t, h, handle.ID, storage.EventStepStarted, storage.EventStepResultLost)
 				live := mustGet(t, handle)
 				if live.Status != tc.status {
 					t.Fatalf("expected %s, got %s (%s)", tc.status, live.Status, live.Error)
@@ -142,7 +142,7 @@ func TestOversizedAtMostOnceResultIsRepeatedOnlyWithConfirmation(t *testing.T) {
 	if exec := mustGet(t, handle); exec.Status != storage.StatusCompleted || calls != 2 {
 		t.Fatalf("expected the confirmed repeat to complete, got %s (%s) after %d calls", exec.Status, exec.Error, calls)
 	}
-	expectJournalTypes(t, h, handle.ID, storage.EventStepStarted, storage.EventStepResultTooLarge, storage.EventRetryMarker, storage.EventStepStarted, storage.EventStepCompleted)
+	expectJournalTypes(t, h, handle.ID, storage.EventStepStarted, storage.EventStepResultLost, storage.EventRetryMarker, storage.EventStepStarted, storage.EventStepCompleted)
 	if res := mustReplay(t, h, wf, handle.ID); !res.Completed || res.WorkflowErr != nil {
 		t.Fatalf("expected JSON replay to complete, got %+v", res)
 	}

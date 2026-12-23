@@ -77,7 +77,7 @@ func (s *operationSource) commitRequest() storage.CommitTurnRequest {
 	}
 	for i := range s.random.IntN(3) {
 		req.Events = append(req.Events, storage.JournalEvent{
-			Seq: int64(len(journal) + i + 1), Type: pick(s.random, storage.EventStepCompleted, storage.EventStepStarted, storage.EventStepOutcomeUnknown, storage.EventStepResultTooLarge), StepKey: "step", Attempt: i,
+			Seq: int64(len(journal) + i + 1), Type: pick(s.random, storage.EventStepCompleted, storage.EventStepStarted, storage.EventStepOutcomeUnknown, storage.EventStepResultLost), StepKey: "step", Attempt: i,
 			Payload: s.optionalBytes(), Error: pick(s.random, "", "declined"), WakeupAt: s.optionalTime(),
 		})
 	}

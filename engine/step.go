@@ -1,0 +1,122 @@
+package engine
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/edmlovers/camille/storage"
+)
+
+type stepOutcome struct {
+	payload      []byte
+	resultLoss   error
+	err          error
+	interruption error
+	contextEnded bool
+}
+
+func (o stepOutcome) lostLease() bool {
+	return o.interruption != nil && !errors.Is(o.interruption, errShutdown) && !errors.Is(o.interruption, storage.ErrExecutionCanceled)
+}
+
+func (w *WorkflowContext) newStepEvent(kind storage.EventType, stepKey string, attempt int) storage.JournalEvent {
+	ev := w.newEvent(kind, stepKey)
+	ev.Attempt = attempt
+	return ev
+}
+
+func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]byte, error), opts StepOptions) ([]byte, error) {
+	if stepKey == "" {
+		panic(abortDeterminism{err: &DeterminismError{
+			ExecutionID: w.exec.ID,
+			Seq:         w.nextSeq(),
+			ActualType:  storage.EventStepCompleted,
+			Detail:      "stepKey must not be empty",
+		}})
+	}
+
+	recorded := w.replayStep(stepKey, opts)
+	if recorded.settled {
+		return recorded.payload, recorded.err
+	}
+
+	if w.replayOnly {
+		panic(suspendReplayDone{})
+	}
+
+	if recorded.openStart {
+		w.requireJournalRoom(fmt.Sprintf("the unknown outcome of step %q", stepKey), 1)
+		return nil, w.recordOutcomeUnknown(stepKey, recorded.attempt, reasonNoOutcomeRecorded)
+	}
+
+	w.stopIfInterrupted()
+	if w.turn.isDraining() {
+		panic(interrupted{cause: errShutdown})
+	}
+	w.requireJournalRoom(fmt.Sprintf("step %q", stepKey), opts.eventsPerAttempt())
+
+	attempt := recorded.attempt + 1
+	if opts.AtMostOnce {
+		w.record(w.newStepEvent(storage.EventStepStarted, stepKey, attempt))
+		if interruptionOf(w.ctx) != nil {
+			return nil, w.recordOutcomeUnknown(stepKey, attempt, reasonShutdownAtStart)
+		}
+		fn = w.containPanic(stepKey, fn)
+	}
+	return w.recordStepOutcome(stepKey, attempt, opts, w.attemptStep(stepKey, attempt, fn, opts.Timeout))
+}
+
+func (w *WorkflowContext) attemptStep(stepKey string, attempt int, fn func(context.Context) ([]byte, error), timeout time.Duration) stepOutcome {
+	stepCtx := w.ctx
+	if timeout > 0 {
+		var cancelStep context.CancelFunc
+		stepCtx, cancelStep = context.WithTimeout(w.ctx, timeout)
+		defer cancelStep()
+	}
+
+	start := w.clock.Now()
+	w.hooks.OnStepStart(stepCtx, w.exec.ID, stepKey, attempt)
+	payload, err := fn(stepCtx)
+	outcome := stepOutcome{payload: payload, err: err}
+	if unencodable, succeeded := err.(*unencodableResult); succeeded {
+		outcome.err, outcome.resultLoss = nil, unencodable.err
+	} else if err == nil {
+		outcome.resultLoss = w.limits.CheckPayload(PayloadStepResult, stepKey, payload)
+	}
+	w.hooks.OnStepEnd(stepCtx, w.exec.ID, stepKey, attempt, w.clock.Now().Sub(start), cmp.Or(outcome.err, outcome.resultLoss))
+
+	outcome.interruption = interruptionOf(stepCtx)
+	outcome.contextEnded = stepCtx.Err() != nil
+	return outcome
+}
+
+func (w *WorkflowContext) recordStepOutcome(stepKey string, attempt int, opts StepOptions, outcome stepOutcome) ([]byte, error) {
+	switch {
+	case outcome.lostLease():
+		panic(interrupted{cause: outcome.interruption})
+	case outcome.resultLoss != nil:
+		panic(uncatchableFailure{err: w.recordResultLoss(stepKey, attempt, outcome.resultLoss)})
+	case outcome.err == nil:
+		completed := w.newStepEvent(storage.EventStepCompleted, stepKey, attempt)
+		completed.Payload = outcome.payload
+		w.record(completed)
+		return outcome.payload, nil
+	case opts.AtMostOnce && outcome.isUnknown():
+		return nil, w.recordOutcomeUnknown(stepKey, attempt, outcome.err.Error())
+	case !opts.AtMostOnce && outcome.interruption != nil:
+		panic(interrupted{cause: outcome.interruption})
+	case !IsNonRetryable(outcome.err) && attempt < opts.Retry.MaxAttempts:
+		scheduled := w.newStepEvent(storage.EventStepRetryScheduled, stepKey, attempt)
+		wakeupAt := scheduled.CreatedAt.Add(opts.Retry.Backoff(attempt))
+		scheduled.Error = recordableText(outcome.err.Error())
+		scheduled.WakeupAt = &wakeupAt
+		panic(suspendRetry{event: scheduled, wakeupAt: wakeupAt})
+	}
+	failed := w.newStepEvent(storage.EventStepFailed, stepKey, attempt)
+	failed.Error = recordableText(outcome.err.Error())
+	w.record(failed)
+	return nil, recordedStepError(failed)
+}

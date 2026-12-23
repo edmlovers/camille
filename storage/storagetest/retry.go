@@ -78,7 +78,7 @@ func runRetryCases(t *testing.T, newStore Factory, baseTime time.Time) {
 		started   = storage.EventStepStarted
 		unknown   = storage.EventStepOutcomeUnknown
 		failed    = storage.EventStepFailed
-		tooLarge  = storage.EventStepResultTooLarge
+		lost      = storage.EventStepResultLost
 		scheduled = storage.EventStepRetryScheduled
 	)
 	open := func(t *testing.T) storage.Store {
@@ -166,7 +166,7 @@ func runRetryCases(t *testing.T, newStore Factory, baseTime time.Time) {
 		"OutcomeUnknown":      {[]storage.JournalEvent{recorded(started, 1), recorded(unknown, 1)}, storage.RepeatNotConfirmedError{Attempt: 1, StartSeq: 1}},
 		"LaterAttempt": {[]storage.JournalEvent{recorded(started, 1), recorded(scheduled, 1), recorded(started, 2), recorded(unknown, 2)},
 			storage.RepeatNotConfirmedError{Attempt: 2, StartSeq: 3}},
-		"ResultLost": {[]storage.JournalEvent{recorded(started, 1), recorded(tooLarge, 1)}, storage.RepeatNotConfirmedError{Attempt: 1, StartSeq: 1, ResultLost: true}},
+		"ResultLost": {[]storage.JournalEvent{recorded(started, 1), recorded(lost, 1)}, storage.RepeatNotConfirmedError{Attempt: 1, StartSeq: 1, ResultLost: true}},
 	} {
 		for _, status := range []storage.ExecutionStatus{storage.StatusFailed, storage.StatusCanceled} {
 			t.Run(fmt.Sprintf("RepeatNeedsConfirmation/%s/%s", name, status), func(t *testing.T) {
@@ -200,11 +200,11 @@ func runRetryCases(t *testing.T, newStore Factory, baseTime time.Time) {
 	})
 
 	for name, journal := range map[string][]storage.JournalEvent{
-		"NothingRecorded":        nil,
-		"KnownFailure":           {recorded(started, 1), recorded(failed, 1)},
-		"RetryScheduled":         {recorded(started, 1), recorded(scheduled, 1)},
-		"OrdinaryResultTooLarge": {recorded(tooLarge, 1)},
-		"HandledUnknownOutcome":  {recorded(started, 1), recorded(unknown, 1), recorded(storage.EventSleepScheduled, 0)},
+		"NothingRecorded":       nil,
+		"KnownFailure":          {recorded(started, 1), recorded(failed, 1)},
+		"RetryScheduled":        {recorded(started, 1), recorded(scheduled, 1)},
+		"OrdinaryResultLost":    {recorded(lost, 1)},
+		"HandledUnknownOutcome": {recorded(started, 1), recorded(unknown, 1), recorded(storage.EventSleepScheduled, 0)},
 	} {
 		t.Run("RetryNeedsNoConfirmation/"+name, func(t *testing.T) {
 			store := open(t)

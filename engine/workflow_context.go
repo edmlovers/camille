@@ -23,10 +23,10 @@ type (
 		event    storage.JournalEvent
 		wakeupAt time.Time
 	}
-	interrupted       struct{ cause error }
-	suspendReplayDone struct{}
-	abortDeterminism  struct{ err *DeterminismError }
-	limitExceeded     struct{ err error }
+	interrupted        struct{ cause error }
+	suspendReplayDone  struct{}
+	abortDeterminism   struct{ err *DeterminismError }
+	uncatchableFailure struct{ err error }
 )
 
 type WorkflowContext struct {
@@ -69,7 +69,7 @@ func (w *WorkflowContext) nextSeq() int64 {
 
 func (w *WorkflowContext) requireJournalRoom(operation string, events int) {
 	if err := w.limits.checkJournal(operation, len(w.journal), events); err != nil {
-		panic(limitExceeded{err: err})
+		panic(uncatchableFailure{err: err})
 	}
 }
 
@@ -96,6 +96,24 @@ func (w *WorkflowContext) checkpoint(events []storage.JournalEvent, consume *sto
 	w.journal = append(w.journal, events...)
 	w.cursor = len(w.journal)
 	w.stopIfCanceled()
+}
+
+func (w *WorkflowContext) record(events ...storage.JournalEvent) {
+	w.checkpoint(events, nil)
+}
+
+func (w *WorkflowContext) newEvent(kind storage.EventType, key string) storage.JournalEvent {
+	return storage.JournalEvent{
+		ExecutionID: w.exec.ID,
+		Seq:         w.nextSeq(),
+		Type:        kind,
+		StepKey:     key,
+		CreatedAt:   w.clock.Now(),
+	}
+}
+
+func followedBy(ev storage.JournalEvent, kind storage.EventType) storage.JournalEvent {
+	return storage.JournalEvent{ExecutionID: ev.ExecutionID, Seq: ev.Seq + 1, Type: kind, StepKey: ev.StepKey, CreatedAt: ev.CreatedAt}
 }
 
 func (w *WorkflowContext) stopIfCanceled() {
@@ -138,132 +156,6 @@ func (w *WorkflowContext) abortMismatch(ev storage.JournalEvent, actualType stor
 	}})
 }
 
-func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]byte, error), opts StepOptions) ([]byte, error) {
-	if stepKey == "" {
-		panic(abortDeterminism{err: &DeterminismError{
-			ExecutionID: w.exec.ID,
-			Seq:         w.nextSeq(),
-			ActualType:  storage.EventStepCompleted,
-			Detail:      "stepKey must not be empty",
-		}})
-	}
-
-	recorded := w.replayStep(stepKey, opts)
-	if recorded.settled {
-		return recorded.payload, recorded.err
-	}
-
-	if w.replayOnly {
-		panic(suspendReplayDone{})
-	}
-
-	if recorded.openStart {
-		w.requireJournalRoom(fmt.Sprintf("the unknown outcome of step %q", stepKey), 1)
-		return nil, w.recordOutcomeUnknown(stepKey, recorded.attempt, reasonNoOutcomeRecorded)
-	}
-
-	w.stopIfInterrupted()
-	if w.turn.isDraining() {
-		panic(interrupted{cause: errShutdown})
-	}
-	w.requireJournalRoom(fmt.Sprintf("step %q", stepKey), opts.eventsPerAttempt())
-
-	attempt := recorded.attempt + 1
-	if opts.AtMostOnce {
-		w.recordStepStart(stepKey, attempt)
-		if interruptionOf(w.ctx) != nil {
-			return nil, w.recordOutcomeUnknown(stepKey, attempt, reasonShutdownAtStart)
-		}
-		fn = w.containPanic(stepKey, fn)
-	}
-	stepCtx := w.ctx
-	var cancelStep context.CancelFunc
-	if opts.Timeout > 0 {
-		stepCtx, cancelStep = context.WithTimeout(w.ctx, opts.Timeout)
-		defer cancelStep()
-	}
-
-	start := w.clock.Now()
-	w.hooks.OnStepStart(stepCtx, w.exec.ID, stepKey, attempt)
-	payload, err := fn(stepCtx)
-	outcome := err
-	if err == nil {
-		outcome = w.limits.CheckPayload(PayloadStepResult, stepKey, payload)
-	}
-	w.hooks.OnStepEnd(stepCtx, w.exec.ID, stepKey, attempt, w.clock.Now().Sub(start), outcome)
-
-	interruption := interruptionOf(stepCtx)
-	leaseLost := interruption != nil && !errors.Is(interruption, errShutdown) && !errors.Is(interruption, storage.ErrExecutionCanceled)
-	if leaseLost || interruption != nil && err != nil && !opts.AtMostOnce {
-		panic(interrupted{cause: interruption})
-	}
-	if opts.AtMostOnce && err != nil && leavesOutcomeUnknown(stepCtx, err) {
-		return nil, w.recordOutcomeUnknown(stepKey, attempt, err.Error())
-	}
-
-	var tooLarge *PayloadTooLargeError
-	if err == nil && errors.As(outcome, &tooLarge) {
-		w.checkpoint([]storage.JournalEvent{{
-			ExecutionID: w.exec.ID,
-			Seq:         w.nextSeq(),
-			Type:        storage.EventStepResultTooLarge,
-			StepKey:     stepKey,
-			Attempt:     attempt,
-			Error:       recordableText(tooLarge.Error()),
-			Payload:     encodeOversizedResult(tooLarge),
-			CreatedAt:   w.clock.Now(),
-		}}, nil)
-		panic(limitExceeded{err: tooLarge})
-	}
-
-	if err == nil {
-		ev := storage.JournalEvent{
-			ExecutionID: w.exec.ID,
-			Seq:         w.nextSeq(),
-			Type:        storage.EventStepCompleted,
-			StepKey:     stepKey,
-			Attempt:     attempt,
-			Payload:     payload,
-			CreatedAt:   w.clock.Now(),
-		}
-		w.checkpoint([]storage.JournalEvent{ev}, nil)
-		return payload, nil
-	}
-
-	message := recordableText(err.Error())
-	maxAttempts := opts.Retry.MaxAttempts
-	if maxAttempts <= 0 {
-		maxAttempts = 1
-	}
-
-	if !IsNonRetryable(err) && attempt < maxAttempts {
-		wakeupAt := w.clock.Now().Add(opts.Retry.Backoff(attempt))
-		ev := storage.JournalEvent{
-			ExecutionID: w.exec.ID,
-			Seq:         w.nextSeq(),
-			Type:        storage.EventStepRetryScheduled,
-			StepKey:     stepKey,
-			Attempt:     attempt,
-			Error:       message,
-			WakeupAt:    &wakeupAt,
-			CreatedAt:   w.clock.Now(),
-		}
-		panic(suspendRetry{event: ev, wakeupAt: wakeupAt})
-	}
-
-	ev := storage.JournalEvent{
-		ExecutionID: w.exec.ID,
-		Seq:         w.nextSeq(),
-		Type:        storage.EventStepFailed,
-		StepKey:     stepKey,
-		Attempt:     attempt,
-		Error:       message,
-		CreatedAt:   w.clock.Now(),
-	}
-	w.checkpoint([]storage.JournalEvent{ev}, nil)
-	return nil, &StepError{StepKey: stepKey, Message: message}
-}
-
 func (w *WorkflowContext) Sleep(d time.Duration) {
 	key := fmt.Sprintf("sleep:%s", d)
 
@@ -288,14 +180,7 @@ func (w *WorkflowContext) Sleep(d time.Duration) {
 		w.requireJournalRoom(fmt.Sprintf("sleep %q", key), 1)
 
 		if !w.clock.Now().Before(wakeupAt) {
-			doneEv := storage.JournalEvent{
-				ExecutionID: w.exec.ID,
-				Seq:         w.nextSeq(),
-				Type:        storage.EventSleepCompleted,
-				StepKey:     ev.StepKey,
-				CreatedAt:   w.clock.Now(),
-			}
-			w.checkpoint([]storage.JournalEvent{doneEv}, nil)
+			w.record(w.newEvent(storage.EventSleepCompleted, ev.StepKey))
 			return
 		}
 
@@ -307,38 +192,15 @@ func (w *WorkflowContext) Sleep(d time.Duration) {
 	}
 	w.requireJournalRoom(fmt.Sprintf("sleep %q", key), 2)
 
-	now := w.clock.Now()
+	scheduled := w.newEvent(storage.EventSleepScheduled, key)
+	wakeupAt := scheduled.CreatedAt.Add(max(d, 0))
+	scheduled.WakeupAt = &wakeupAt
 	if d <= 0 {
-		schedEv := storage.JournalEvent{
-			ExecutionID: w.exec.ID,
-			Seq:         w.nextSeq(),
-			Type:        storage.EventSleepScheduled,
-			StepKey:     key,
-			WakeupAt:    &now,
-			CreatedAt:   now,
-		}
-		doneEv := storage.JournalEvent{
-			ExecutionID: w.exec.ID,
-			Seq:         w.nextSeq() + 1,
-			Type:        storage.EventSleepCompleted,
-			StepKey:     key,
-			CreatedAt:   now,
-		}
-		w.checkpoint([]storage.JournalEvent{schedEv, doneEv}, nil)
+		w.record(scheduled, followedBy(scheduled, storage.EventSleepCompleted))
 		return
 	}
-
-	wakeupAt := now.Add(d)
-	schedEv := storage.JournalEvent{
-		ExecutionID: w.exec.ID,
-		Seq:         w.nextSeq(),
-		Type:        storage.EventSleepScheduled,
-		StepKey:     key,
-		WakeupAt:    &wakeupAt,
-		CreatedAt:   now,
-	}
 	panic(suspendWait{
-		events:   []storage.JournalEvent{schedEv},
+		events:   []storage.JournalEvent{scheduled},
 		wakeupAt: &wakeupAt,
 	})
 }
@@ -386,28 +248,14 @@ func (w *WorkflowContext) WaitForEvent(signalName string, timeout time.Duration)
 
 		sigs := w.unconsumedSignals(signalName)
 		if len(sigs) > 0 {
-			seq := w.nextSeq()
-			recvEv := storage.JournalEvent{
-				ExecutionID: w.exec.ID,
-				Seq:         seq,
-				Type:        storage.EventSignalReceived,
-				StepKey:     signalName,
-				Payload:     sigs[0].Payload,
-				CreatedAt:   w.clock.Now(),
-			}
-			w.checkpoint([]storage.JournalEvent{recvEv}, &storage.SignalConsumption{ID: sigs[0].ID, Seq: seq})
+			received := w.newEvent(storage.EventSignalReceived, signalName)
+			received.Payload = sigs[0].Payload
+			w.checkpoint([]storage.JournalEvent{received}, &storage.SignalConsumption{ID: sigs[0].ID, Seq: received.Seq})
 			return sigs[0].Payload, nil
 		}
 
 		if deadline != nil && !w.clock.Now().Before(*deadline) {
-			timeoutEv := storage.JournalEvent{
-				ExecutionID: w.exec.ID,
-				Seq:         w.nextSeq(),
-				Type:        storage.EventSignalTimedOut,
-				StepKey:     signalName,
-				CreatedAt:   w.clock.Now(),
-			}
-			w.checkpoint([]storage.JournalEvent{timeoutEv}, nil)
+			w.record(w.newEvent(storage.EventSignalTimedOut, signalName))
 			return nil, ErrTimeout
 		}
 
@@ -422,48 +270,22 @@ func (w *WorkflowContext) WaitForEvent(signalName string, timeout time.Duration)
 	}
 	w.requireJournalRoom(fmt.Sprintf("wait for signal %q", signalName), 2)
 
-	now := w.clock.Now()
-	var deadline *time.Time
+	waiting := w.newEvent(storage.EventWaitSignal, signalName)
 	if timeout > 0 {
-		d := now.Add(timeout)
-		deadline = &d
+		deadline := waiting.CreatedAt.Add(timeout)
+		waiting.WakeupAt = &deadline
 	}
 
 	sigs := w.unconsumedSignals(signalName)
 	if len(sigs) > 0 {
-		seq1 := w.nextSeq()
-		seq2 := seq1 + 1
-		waitEv := storage.JournalEvent{
-			ExecutionID: w.exec.ID,
-			Seq:         seq1,
-			Type:        storage.EventWaitSignal,
-			StepKey:     signalName,
-			WakeupAt:    deadline,
-			CreatedAt:   now,
-		}
-		recvEv := storage.JournalEvent{
-			ExecutionID: w.exec.ID,
-			Seq:         seq2,
-			Type:        storage.EventSignalReceived,
-			StepKey:     signalName,
-			Payload:     sigs[0].Payload,
-			CreatedAt:   now,
-		}
-		w.checkpoint([]storage.JournalEvent{waitEv, recvEv}, &storage.SignalConsumption{ID: sigs[0].ID, Seq: seq2})
+		received := followedBy(waiting, storage.EventSignalReceived)
+		received.Payload = sigs[0].Payload
+		w.checkpoint([]storage.JournalEvent{waiting, received}, &storage.SignalConsumption{ID: sigs[0].ID, Seq: received.Seq})
 		return sigs[0].Payload, nil
 	}
-
-	waitEv := storage.JournalEvent{
-		ExecutionID: w.exec.ID,
-		Seq:         w.nextSeq(),
-		Type:        storage.EventWaitSignal,
-		StepKey:     signalName,
-		WakeupAt:    deadline,
-		CreatedAt:   now,
-	}
 	panic(suspendWait{
-		events:        []storage.JournalEvent{waitEv},
-		wakeupAt:      deadline,
+		events:        []storage.JournalEvent{waiting},
+		wakeupAt:      waiting.WakeupAt,
 		waitingSignal: signalName,
 	})
 }
@@ -499,15 +321,8 @@ func (w *WorkflowContext) Version(changeID string, minSupported, maxSupported in
 	}
 	w.requireJournalRoom(fmt.Sprintf("version %q", changeID), 1)
 
-	payload, _ := json.Marshal(maxSupported)
-	ev := storage.JournalEvent{
-		ExecutionID: w.exec.ID,
-		Seq:         w.nextSeq(),
-		Type:        storage.EventVersionMarker,
-		StepKey:     changeID,
-		Payload:     payload,
-		CreatedAt:   w.clock.Now(),
-	}
-	w.checkpoint([]storage.JournalEvent{ev}, nil)
+	chosen := w.newEvent(storage.EventVersionMarker, changeID)
+	chosen.Payload, _ = json.Marshal(maxSupported)
+	w.record(chosen)
 	return maxSupported
 }

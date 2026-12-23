@@ -23,7 +23,7 @@ type RepeatNotConfirmedError struct {
 func (e *RepeatNotConfirmedError) Error() string {
 	reason := "its outcome is unknown, so its side effect may already have happened"
 	if e.ResultLost {
-		reason = "it already succeeded and only its result was too large to keep"
+		reason = "it already succeeded and only its result could not be recorded"
 	}
 	return fmt.Sprintf("storage: retrying execution %q would repeat at-most-once step %q (attempt %d, started at journal seq %d): %s; the retry must confirm start %d to repeat it",
 		e.ExecutionID, e.StepKey, e.Attempt, e.StartSeq, reason, e.StartSeq)
@@ -33,6 +33,10 @@ func (e *RepeatNotConfirmedError) Unwrap() error { return ErrInvalidTransition }
 
 type retryConfirmation struct {
 	ConfirmedStart int64 `json:"confirmed_start"`
+}
+
+func (t EventType) RepeatNeedsConfirmation() bool {
+	return t == EventStepOutcomeUnknown || t == EventStepResultLost
 }
 
 func (ev JournalEvent) ConfirmedStart() int64 {
@@ -101,17 +105,17 @@ func lastUnsettledStart(journal []JournalEvent) (start JournalEvent, resultLost,
 	var confirmations []int64
 	outcomeSeen := false
 	for _, ev := range slices.Backward(journal) {
-		switch ev.Type {
-		case EventRetryMarker:
+		switch {
+		case ev.Type == EventRetryMarker:
 			confirmations = append(confirmations, ev.ConfirmedStart())
-		case EventStepStarted:
+		case ev.Type == EventStepStarted:
 			return ev, resultLost, slices.Contains(confirmations, ev.Seq)
-		case EventStepOutcomeUnknown, EventStepResultTooLarge:
+		case ev.Type.RepeatNeedsConfirmation():
 			if outcomeSeen {
 				return JournalEvent{}, false, false
 			}
 			outcomeSeen = true
-			resultLost = ev.Type == EventStepResultTooLarge
+			resultLost = ev.Type == EventStepResultLost
 		default:
 			return JournalEvent{}, false, false
 		}

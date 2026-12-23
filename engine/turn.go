@@ -213,7 +213,7 @@ func (t *turn) endingForPanic(recovered any) ending {
 	if cause := interruptionOf(t.ctx); cause != nil {
 		return endingFor(cause)
 	}
-	if exceeded, ok := recovered.(limitExceeded); ok {
+	if exceeded, ok := recovered.(uncatchableFailure); ok {
 		return failedEnding(exceeded.err)
 	}
 	return failedEnding(fmt.Errorf("workflow panic: %v", recovered))
