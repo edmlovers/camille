@@ -48,6 +48,9 @@ func (t storageTiming) backoffAfter(failures int) time.Duration {
 }
 
 func pause(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
+		return context.Cause(ctx)
+	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {

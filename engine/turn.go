@@ -336,12 +336,14 @@ func (w *worker) beginTurn(claimed claimedExecution) *turn {
 }
 
 func waitWithin(done <-chan struct{}, limit time.Duration) bool {
-	timer := time.NewTimer(limit)
-	defer timer.Stop()
-	select {
-	case <-done:
-		return true
-	case <-timer.C:
+	if limit > 0 {
+		timer := time.NewTimer(limit)
+		defer timer.Stop()
+		select {
+		case <-done:
+			return true
+		case <-timer.C:
+		}
 	}
 	select {
 	case <-done:
