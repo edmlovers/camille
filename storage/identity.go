@@ -43,8 +43,8 @@ func (e Execution) WithResolvedIdentity() (Execution, error) {
 	return e, nil
 }
 
-func (e Execution) RequireSameWorkflow(existing Execution) error {
-	if existing.WorkflowName == e.WorkflowName {
+func (e Execution) RequireSameWorkflowAndQueue(existing Execution) error {
+	if existing.WorkflowName == e.WorkflowName && existing.Queue == e.Queue {
 		return nil
 	}
 	return &WorkflowConflictError{
@@ -52,6 +52,8 @@ func (e Execution) RequireSameWorkflow(existing Execution) error {
 		IdempotencyKey:    existing.IdempotencyKey,
 		ExistingWorkflow:  existing.WorkflowName,
 		RequestedWorkflow: e.WorkflowName,
+		ExistingQueue:     existing.Queue,
+		RequestedQueue:    e.Queue,
 	}
 }
 
@@ -60,6 +62,8 @@ type WorkflowConflictError struct {
 	IdempotencyKey    string
 	ExistingWorkflow  string
 	RequestedWorkflow string
+	ExistingQueue     string
+	RequestedQueue    string
 }
 
 func (e *WorkflowConflictError) Error() string {
@@ -67,7 +71,8 @@ func (e *WorkflowConflictError) Error() string {
 	if e.IdempotencyKey != "" {
 		identity = fmt.Sprintf("idempotency key %q", e.IdempotencyKey)
 	}
-	return fmt.Sprintf("storage: cannot start workflow %q: %s already belongs to an execution of workflow %q", e.RequestedWorkflow, identity, e.ExistingWorkflow)
+	return fmt.Sprintf("storage: cannot start workflow %q in queue %q: %s already belongs to an execution of workflow %q in queue %q",
+		e.RequestedWorkflow, e.RequestedQueue, identity, e.ExistingWorkflow, e.ExistingQueue)
 }
 
 func (e *WorkflowConflictError) Unwrap() error { return ErrPermanent }

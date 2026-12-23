@@ -77,13 +77,6 @@ func ValidateClaim(leaseOwner string, queue string, workflowNames []string) erro
 	return nil
 }
 
-func (s Signal) Validate(execID string) error {
-	if s.ID == "" || s.Name == "" {
-		return fmt.Errorf("%w: signal ID and Name are required", ErrInvalidTransition)
-	}
-	return validateNames(callerName{NameExecutionID, execID}, callerName{NameSignalID, s.ID}, callerName{NameSignal, s.Name})
-}
-
 func ValidateSignalQuery(execID string, signalName string) error {
 	return validateNames(callerName{NameExecutionID, execID}, callerName{NameSignal, signalName})
 }

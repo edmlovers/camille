@@ -2,12 +2,15 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
 
 	"github.com/edmlovers/camille/storage"
 )
+
+const signalColumns = "id, execution_id, name, payload, consumed_seq, created_at"
 
 func scanSignal(row pgx.CollectableRow) (storage.Signal, error) {
 	var sig storage.Signal
@@ -18,10 +21,16 @@ func scanSignal(row pgx.CollectableRow) (storage.Signal, error) {
 	return sig, nil
 }
 
-func isSignalAccepted(ctx context.Context, tx pgx.Tx, execID string, signalID string) (bool, error) {
-	var accepted bool
-	err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM camille_signals WHERE execution_id = $1 AND id = $2)", execID, signalID).Scan(&accepted)
-	return accepted, err
+func requireSameAcceptedSignal(ctx context.Context, tx pgx.Tx, execID string, sig storage.Signal) error {
+	rows, err := tx.Query(ctx, "SELECT "+signalColumns+" FROM camille_signals WHERE execution_id = $1 AND id = $2", execID, sig.ID)
+	if err != nil {
+		return err
+	}
+	accepted, err := pgx.CollectExactlyOneRow(rows, scanSignal)
+	if err != nil {
+		return err
+	}
+	return sig.RequireSame(accepted)
 }
 
 func hasOtherUnconsumedSignal(ctx context.Context, tx pgx.Tx, req storage.CommitTurnRequest) (bool, error) {
@@ -63,8 +72,8 @@ func (s *Store) DeliverSignal(ctx context.Context, execID string, sig storage.Si
 			return err
 		}
 		if exec.Status.IsTerminal() {
-			accepted, err := isSignalAccepted(ctx, tx, execID, sig.ID)
-			if err == nil && !accepted {
+			err := requireSameAcceptedSignal(ctx, tx, execID, sig)
+			if errors.Is(err, pgx.ErrNoRows) {
 				return storage.ErrExecutionFinished
 			}
 			return err
@@ -79,8 +88,11 @@ func (s *Store) DeliverSignal(ctx context.Context, execID string, sig storage.Si
 			VALUES ($1, $2, $3, $4, $5)
 			ON CONFLICT (execution_id, id) DO NOTHING`,
 			execID, sig.ID, sig.Name, sig.Payload, toStoredTime(sig.CreatedAt))
-		if err != nil || inserted.RowsAffected() == 0 {
+		if err != nil {
 			return err
+		}
+		if inserted.RowsAffected() == 0 {
+			return requireSameAcceptedSignal(ctx, tx, execID, sig)
 		}
 		if exec.Status != storage.StatusWaiting || exec.WaitingSignal != sig.Name {
 			return nil
@@ -103,7 +115,7 @@ func (s *Store) ListUnconsumedSignals(ctx context.Context, execID string, name s
 
 func (s *Store) listUnconsumedSignals(ctx context.Context, execID string, name string) ([]storage.Signal, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, execution_id, name, payload, consumed_seq, created_at
+		SELECT `+signalColumns+`
 		FROM camille_signals
 		WHERE execution_id = $1 AND consumed_seq = 0 AND ($2 = '' OR name = $2)
 		ORDER BY seq`, execID, name)

@@ -3,6 +3,7 @@ package storagetest
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -67,7 +68,7 @@ func runIdentityCases(t *testing.T, newStore Factory, baseTime time.Time) {
 				if err != nil || !created {
 					t.Fatalf("CreateExecution: created=%v err=%v", created, err)
 				}
-				want := storage.WorkflowConflictError{ExecutionID: charge.ID, IdempotencyKey: identity.IdempotencyKey, ExistingWorkflow: "charge", RequestedWorkflow: "ship"}
+				want := storage.WorkflowConflictError{ExecutionID: charge.ID, IdempotencyKey: identity.IdempotencyKey, ExistingWorkflow: "charge", RequestedWorkflow: "ship", ExistingQueue: storage.DefaultQueue, RequestedQueue: storage.DefaultQueue}
 				for _, status := range []storage.ExecutionStatus{storage.StatusPending, storage.StatusCompleted} {
 					var conflict *storage.WorkflowConflictError
 					got, created, err := start("ship", "1")
@@ -90,6 +91,27 @@ func runIdentityCases(t *testing.T, newStore Factory, baseTime time.Time) {
 					}
 				}
 			})
+		}
+	})
+
+	t.Run("ExecutionIDBelongsToOneQueue", func(t *testing.T) {
+		store := newStore(t, NewManualClock(baseTime))
+		start := func(queue string) (storage.Execution, bool, error) {
+			return store.CreateExecution(ctx, storage.Execution{ID: "order-1", WorkflowName: "charge", Queue: queue})
+		}
+		if _, created, err := start("orders"); err != nil || !created {
+			t.Fatalf("CreateExecution: created=%v err=%v", created, err)
+		}
+		if again, created, err := start("orders"); err != nil || created || again.Queue != "orders" {
+			t.Fatalf("expected the resent start to return the execution, got %+v created=%v err=%v", again, created, err)
+		}
+		for requested, resolved := range map[string]string{"": storage.DefaultQueue, "refunds": "refunds"} {
+			want := storage.WorkflowConflictError{ExecutionID: "order-1", ExistingWorkflow: "charge", RequestedWorkflow: "charge", ExistingQueue: "orders", RequestedQueue: resolved}
+			var conflict *storage.WorkflowConflictError
+			got, created, err := start(requested)
+			if created || got.ID != "" || !errors.As(err, &conflict) || *conflict != want || !errors.Is(err, storage.ErrPermanent) || !strings.Contains(err.Error(), "orders") || !strings.Contains(err.Error(), resolved) {
+				t.Fatalf("expected %+v, got %+v created=%v err=%v", want, got, created, err)
+			}
 		}
 	})
 

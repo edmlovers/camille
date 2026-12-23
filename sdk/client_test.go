@@ -219,3 +219,24 @@ func TestClientRejectsInvalidNamesWithoutCallingStorage(t *testing.T) {
 		})
 	}
 }
+
+func TestSignalIDReusedForAnotherSignalIsRejected(t *testing.T) {
+	withFaultyClient(t, func(t *testing.T, faults *storagetest.FaultyStore, _ storage.Store, client *sdk.Client) {
+		ctx := context.Background()
+		handle, err := sdk.Start(ctx, client, greeting, struct{}{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		faults.DropResponse(storagetest.Target{Method: storagetest.MethodDeliverSignal, Times: 1})
+		if err := sdk.Signal(ctx, client, handle.ID, "1", "approve", "yes"); err != nil {
+			t.Fatalf("expected the resent signal to succeed, got %v", err)
+		}
+		var conflict *sdk.SignalConflictError
+		if err := sdk.Signal(ctx, client, handle.ID, "1", "cancel", "yes"); !errors.As(err, &conflict) || conflict.StoredName != "approve" || conflict.RequestedName != "cancel" {
+			t.Fatalf("expected a conflict naming both signals, got %v", err)
+		}
+		if err := sdk.Signal(ctx, client, handle.ID, "1", "approve", "no"); !errors.As(err, &conflict) {
+			t.Fatalf("expected a conflict for another payload, got %v", err)
+		}
+	})
+}

@@ -22,6 +22,7 @@ type (
 
 	RepeatNotConfirmedError = storage.RepeatNotConfirmedError
 	WorkflowConflictError   = storage.WorkflowConflictError
+	SignalConflictError     = storage.SignalConflictError
 	InvalidNameError        = storage.InvalidNameError
 )
 

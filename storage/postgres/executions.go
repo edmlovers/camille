@@ -93,7 +93,7 @@ func (s *Store) CreateExecution(ctx context.Context, exec storage.Execution) (st
 			}
 			stored, err = getExecution(ctx, tx, exec.ID)
 			if err == nil {
-				return exec.RequireSameWorkflow(stored)
+				return exec.RequireSameWorkflowAndQueue(stored)
 			}
 			if !errors.Is(err, storage.ErrNotFound) {
 				return err

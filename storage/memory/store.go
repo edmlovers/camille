@@ -12,12 +12,12 @@ import (
 )
 
 type Store struct {
-	mu         *sync.Mutex
-	clock      storage.Clock
-	executions map[string]*storage.Execution
-	journals   map[string][]storage.JournalEvent
-	signals    map[string][]storage.Signal
-	signalIDs  map[string]map[string]struct{}
+	mu              *sync.Mutex
+	clock           storage.Clock
+	executions      map[string]*storage.Execution
+	journals        map[string][]storage.JournalEvent
+	signals         map[string][]storage.Signal
+	signalPositions map[string]map[string]int
 }
 
 func New(clock storage.Clock) *Store {
@@ -25,12 +25,12 @@ func New(clock storage.Clock) *Store {
 		clock = storage.RealClock{}
 	}
 	return &Store{
-		mu:         new(sync.Mutex),
-		clock:      clock,
-		executions: make(map[string]*storage.Execution),
-		journals:   make(map[string][]storage.JournalEvent),
-		signals:    make(map[string][]storage.Signal),
-		signalIDs:  make(map[string]map[string]struct{}),
+		mu:              new(sync.Mutex),
+		clock:           clock,
+		executions:      make(map[string]*storage.Execution),
+		journals:        make(map[string][]storage.JournalEvent),
+		signals:         make(map[string][]storage.Signal),
+		signalPositions: make(map[string]map[string]int),
 	}
 }
 
@@ -92,7 +92,7 @@ func (s *Store) CreateExecution(ctx context.Context, exec storage.Execution) (st
 	defer s.mu.Unlock()
 
 	if existing, ok := s.executions[exec.ID]; ok {
-		if err := exec.RequireSameWorkflow(*existing); err != nil {
+		if err := exec.RequireSameWorkflowAndQueue(*existing); err != nil {
 			return storage.Execution{}, false, err
 		}
 		return cloneExecution(existing), false, nil
@@ -362,14 +362,14 @@ func (s *Store) DeliverSignal(ctx context.Context, execID string, sig storage.Si
 	if !ok {
 		return storage.ErrNotFound
 	}
-	if _, accepted := s.signalIDs[execID][sig.ID]; accepted {
-		return nil
+	if position, accepted := s.signalPositions[execID][sig.ID]; accepted {
+		return sig.RequireSame(s.signals[execID][position])
 	}
 	if exec.Status.IsTerminal() {
 		return storage.ErrExecutionFinished
 	}
-	if s.signalIDs[execID] == nil {
-		s.signalIDs[execID] = make(map[string]struct{})
+	if s.signalPositions[execID] == nil {
+		s.signalPositions[execID] = make(map[string]int)
 	}
 
 	now := s.clock.Now()
@@ -379,8 +379,8 @@ func (s *Store) DeliverSignal(ctx context.Context, execID string, sig storage.Si
 	if cp.CreatedAt.IsZero() {
 		cp.CreatedAt = now
 	}
+	s.signalPositions[execID][sig.ID] = len(s.signals[execID])
 	s.signals[execID] = append(s.signals[execID], cp)
-	s.signalIDs[execID][sig.ID] = struct{}{}
 
 	if exec.Status == storage.StatusWaiting && exec.WaitingSignal != "" && exec.WaitingSignal == sig.Name {
 		exec.Status = storage.StatusPending
