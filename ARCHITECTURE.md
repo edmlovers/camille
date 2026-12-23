@@ -197,6 +197,7 @@ if _, err := sdk.Step(ctx, "charge", chargeWith(key)); err != nil {
 }
 ```
 
+- Stop at the first compensation step that fails and return its error. A retry then runs that step again. If the workflow goes on to the next compensation step instead, the failure counts as handled, and a retry replays it without ever repeating it.
 - A stalled worker can act late, even after another worker has run the compensation. The provider must therefore reject a charge or reservation whose key was already released or refunded. Camille cannot prevent this, because its fencing protects only its own store.
 
 **Use `Version` to change a workflow that has executions in flight.** `Version(ctx, changeID, minSupported, maxSupported)` returns one value per change ID for the whole execution, decided by the first call:
