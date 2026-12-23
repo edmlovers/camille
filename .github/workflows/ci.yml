@@ -61,3 +61,20 @@ jobs:
           go-version-file: go.mod
       - name: Test
         run: go test -race ./...
+
+  failover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CAMILLE_FAILOVER: short
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Pull PostgreSQL
+        run: docker pull --quiet postgres:17
+      - name: Kill and promote PostgreSQL under load
+        run: go test ./storage/postgres/failovertest -count=1 -v -timeout 12m

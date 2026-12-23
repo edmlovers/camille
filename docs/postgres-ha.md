@@ -2,8 +2,6 @@
 
 Camille does not replicate data itself (ADR-0003). It relies on PostgreSQL never to lose a commit that it has acknowledged. This guide lists the settings under which that holds, and what happens during a failover. The measurements are in [evidence/postgres-failover.md](evidence/postgres-failover.md).
 
-> **Known defect.** If the primary answers reads but cannot commit for longer than the lease TTL, for example because its only standby is down, Camille can revoke the **Lease** of a live worker. No acknowledged data is lost and no at-most-once side effect runs twice, but ordinary steps can run again and an **Execution** interrupted during an at-most-once step can end as `failed`. See [When commits stall](#when-commits-stall) for how to avoid it.
-
 ## Supported settings
 
 | Setting | Value | Why |
@@ -53,7 +51,7 @@ Add your TLS settings. pgx accepts this DSN in `postgres.Open` and `pgxpool.New`
 1. Stop the old primary and make sure that it cannot come back: power it off, or remove its storage and network access.
 2. Promote the most advanced synchronous standby.
 3. Attach a standby to the new primary.
-4. Let clients reach the new primary, for example by switching the proxy or opening the firewall. With at least one other standby that follows the new primary within the lease TTL, clients can be let in at promotion.
+4. Let clients reach the new primary, for example by switching the proxy or opening the firewall. Letting them in at promotion is safe too: their writes wait until a standby is attached.
 5. Rebuild the old primary as a new standby, with `pg_basebackup` or `pg_rewind`.
 
 **Fencing is not optional.** An old primary that returns still accepts connections and reports itself as read-write, so workers may choose it if it comes first in the DSN. As long as its listed standby does not follow it, it acknowledges no write, but it serves outdated reads and definite rejections, such as a lost **Lease**.
@@ -65,14 +63,13 @@ Add your TLS settings. pgx accepts this DSN in `postgres.Open` and `pgxpool.New`
 - Logs show `storage call failed, retrying` and `lease renewal failed, retrying`. These are normal during the outage.
 - Workers resume by themselves, usually within a few seconds of the first commit that the new primary can accept.
 - **Executions** of a worker that crashed are recovered later than usual: after an outage, workers wait one lease TTL before they recover expired **Leases**.
-- An outage of the whole database may last longer than the lease TTL without repeating a step.
+- An outage may last longer than the lease TTL without repeating a step, whether the database is unreachable or only cannot commit.
 
 ## When commits stall
 
-A primary without a synchronous standby still answers reads. Workers then conclude that storage is healthy, wait one lease TTL, and recover **Leases** that look expired only because their live holders could not renew them. Until this is fixed:
+A primary without a synchronous standby still answers reads, but no commit is acknowledged. Camille treats this as an outage: nothing new starts, running steps keep their results, and no **Lease** is recovered until one lease TTL after commits work again.
 
 - Run at least two synchronous standbys with `ANY 1`, so that losing one does not stop commits.
-- After a promotion, keep clients away until a standby is attached (step 4), unless another standby follows at once.
-- Use a lease TTL longer than the time it takes to restore a standby. The default is 30 s; a longer TTL delays the recovery of crashed workers by the same amount.
-- Alert when no row of `pg_stat_replication` has `sync_state` `sync` or `quorum`, and act within the lease TTL.
-- If an **Execution** failed because an at-most-once outcome is unknown, check the external system, then use a **Retry** with confirmation.
+- Alert when no row of `pg_stat_replication` has `sync_state` `sync` or `quorum`.
+
+To notice such an outage, a worker without recent writes commits an empty message to the WAL with `pg_logical_emit_message`, about every 2.5 s at the default lease TTL of 30 s. This touches no table and needs no privilege or `wal_level` beyond the defaults. Each message uses one transaction ID. Consumers of logical decoding may see messages with the prefix `camille` and can ignore them.
