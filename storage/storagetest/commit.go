@@ -375,6 +375,45 @@ func runCommitCases(t *testing.T, newStore Factory, baseTime time.Time) {
 		expectSameAnswer("a retry and a cancellation")
 	})
 
+	t.Run("CommitThatKeepsTheLeaseReportsARequestedCancellation", func(t *testing.T) {
+		store := newStore(t, NewManualClock(baseTime))
+		createExecution(t, store, storage.Execution{ID: "exec"})
+		held := claimOne(t, store, "w1")
+		expectReport := func(req storage.CommitTurnRequest, want bool) storage.CommitTurnResult {
+			t.Helper()
+			result := mustCommit(t, store, req)
+			if result.CancelRequested != want || result.Status != storage.StatusRunning {
+				t.Fatalf("commit %s: expected a running execution with cancel requested=%v, got %+v", req.CommitID, want, result)
+			}
+			return result
+		}
+		before := checkpointRequest(held, "before", stepCompleted(1))
+		held.Version = expectReport(before, false).NewVersion
+		expectReport(before, false)
+		mustCancel(t, store, "exec")
+		expectReport(before, true)
+		after := checkpointRequest(held, "after", stepCompleted(2))
+		held.Version = expectReport(after, true).NewVersion
+		expectReport(after, true)
+		if journal := loadJournal(t, store, "exec"); len(journal) != 2 {
+			t.Fatalf("expected both checkpoints to be kept, got %+v", journal)
+		}
+
+		release := releaseRequest(held, "release")
+		release.Events = []storage.JournalEvent{stepCompleted(3)}
+		first := mustCommit(t, store, release)
+		if first.Status != storage.StatusCanceled || first.CancelRequested {
+			t.Fatalf("expected a released commit to report the cancellation only as its status, got %+v", first)
+		}
+		if err := store.RetryExecution(ctx, "exec", storage.RetryRequest{ID: "r"}); err != nil {
+			t.Fatal(err)
+		}
+		if resent := mustCommit(t, store, release); !sameCommitResult(first, resent) {
+			t.Fatalf("expected resend result %+v, got %+v", first, resent)
+		}
+		expectReport(checkpointRequest(claimOne(t, store, "w2"), "retried", storage.JournalEvent{Seq: 5, Type: storage.EventStepCompleted, StepKey: "s"}), false)
+	})
+
 	t.Run("SignalConsumedByTheParkingCommitDoesNotWakeIt", func(t *testing.T) {
 		for remaining, want := range []storage.ExecutionStatus{storage.StatusWaiting, storage.StatusPending} {
 			store := newStore(t, NewManualClock(baseTime))

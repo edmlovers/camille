@@ -95,6 +95,7 @@ type turn struct {
 	worker   *worker
 	lease    *heldLease
 	logger   *slog.Logger
+	canceled bool
 }
 
 func (t *turn) isDraining() bool {
@@ -120,6 +121,10 @@ func (t *turn) commit(req storage.CommitTurnRequest) (storage.ExecutionStatus, e
 		t.lease.extendedSince(sentAt)
 	}
 	t.version = result.NewVersion
+	if result.CancelRequested {
+		t.canceled = true
+		t.lease.interrupt(storage.ErrExecutionCanceled)
+	}
 	if len(req.Events) > 0 {
 		t.attempt = 0
 		t.warnAboutJournal(req.Events)
@@ -166,6 +171,10 @@ func (t *turn) checkpoint(events []storage.JournalEvent, consume *storage.Signal
 		ConsumeSignal: consume,
 	})
 	return err
+}
+
+func (t *turn) isCanceled() bool {
+	return t.canceled || errors.Is(interruptionOf(t.ctx), storage.ErrExecutionCanceled)
 }
 
 func (t *turn) confirmLease() error {

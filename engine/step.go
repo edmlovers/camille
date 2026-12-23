@@ -76,8 +76,13 @@ func (w *WorkflowContext) runStep(stepKey string, fn func(context.Context) ([]by
 
 	attempt := recorded.attempt + 1
 	if opts.AtMostOnce {
-		w.record(w.newStepEvent(storage.EventStepStarted, stepKey, attempt))
-		if w.turn.confirmLease() != nil || interruptionOf(w.ctx) != nil {
+		w.write([]storage.JournalEvent{w.newStepEvent(storage.EventStepStarted, stepKey, attempt)}, nil)
+		unconfirmed := w.turn.confirmLease()
+		if w.turn.isCanceled() {
+			w.stopCanceledAtStart(stepKey, attempt)
+		}
+		w.stopIfCanceled()
+		if unconfirmed != nil || interruptionOf(w.ctx) != nil {
 			return nil, w.recordOutcomeUnknown(stepKey, attempt, reasonInterruptedAtStart)
 		}
 		fn = w.containPanic(stepKey, fn)

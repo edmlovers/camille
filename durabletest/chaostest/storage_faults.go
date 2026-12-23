@@ -365,6 +365,37 @@ func finishedStepIsKeptWhenCanceled(w *world) {
 	w.expectJournal("canceled-late-1", storage.EventStepCompleted)
 }
 
+func nothingStartsOnceCancelHasReturned(opts ...sdk.StepOption) func(w *world) {
+	return func(w *world) {
+		step := w.blockingStep()
+		effects := &sideEffects{}
+		wf := sdk.NewWorkflow("order", func(ctx *sdk.Context, _ struct{}) (string, error) {
+			if _, err := sdk.Step(ctx, "reserve", step.runIgnoringCancellation); err != nil {
+				return "", err
+			}
+			return sdk.Step(ctx, "charge", func(context.Context) (string, error) {
+				effects.happen("charge")
+				return "charged", nil
+			}, opts...)
+		})
+		worker := w.worker("only")
+		sdk.Register(worker.engine, wf)
+		worker.start()
+		startAs(w, wf, "order-1", struct{}{})
+		w.awaitClosed("the step to start", step.started)
+		worker.faults.DropResponse(storagetest.Target{Method: storagetest.MethodCommitTurn, Times: 1})
+		if err := worker.client.Cancel(context.Background(), "order-1"); err != nil {
+			w.t.Fatalf("Cancel: %v", err)
+		}
+		step.release()
+		w.awaitStatus("order-1", storage.StatusCanceled)
+		w.expectJournal("order-1", storage.EventStepCompleted)
+		if effects.count("charge") != 0 {
+			w.t.Fatal("a step started after Cancel had returned")
+		}
+	}
+}
+
 func stepTimeoutIsAnOutcome(w *world) {
 	step := w.blockingStep()
 	wf := sdk.NewWorkflow("timed-out", func(ctx *sdk.Context, _ struct{}) (string, error) {

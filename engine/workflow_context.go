@@ -97,12 +97,16 @@ func (w *WorkflowContext) stopIfInterrupted() {
 }
 
 func (w *WorkflowContext) checkpoint(events []storage.JournalEvent, consume *storage.SignalConsumption) {
+	w.write(events, consume)
+	w.stopIfCanceled()
+}
+
+func (w *WorkflowContext) write(events []storage.JournalEvent, consume *storage.SignalConsumption) {
 	if err := w.turn.checkpoint(events, consume); err != nil {
 		panic(interrupted{cause: err})
 	}
 	w.journal = append(w.journal, events...)
 	w.cursor = len(w.journal)
-	w.stopIfCanceled()
 }
 
 func (w *WorkflowContext) record(events ...storage.JournalEvent) {
@@ -124,6 +128,9 @@ func followedBy(ev storage.JournalEvent, kind storage.EventType) storage.Journal
 }
 
 func (w *WorkflowContext) stopIfCanceled() {
+	if w.turn.isCanceled() {
+		panic(interrupted{cause: storage.ErrExecutionCanceled})
+	}
 	if cause := interruptionOf(w.ctx); cause != nil && !errors.Is(cause, errShutdown) {
 		panic(interrupted{cause: cause})
 	}

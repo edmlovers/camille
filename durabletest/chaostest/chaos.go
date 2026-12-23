@@ -18,6 +18,7 @@ func Run(t *testing.T, backend Backend) {
 	backend.run(t, "StuckCommitsDelayNoOtherExecution", stuckCommitsDelayNoOtherExecution)
 	backend.run(t, "CancellationSurvivesFaults", cancellationSurvivesFaults)
 	backend.run(t, "FinishedStepIsKeptWhenCanceled", finishedStepIsKeptWhenCanceled)
+	backend.run(t, "NothingStartsOnceCancelHasReturned", nothingStartsOnceCancelHasReturned())
 	backend.run(t, "StepTimeoutIsAnOutcome", stepTimeoutIsAnOutcome)
 
 	backend.run(t, "LiveWorkerKeepsLeaseAfterOutage", liveWorkerKeepsLeaseAfterOutage)
@@ -56,6 +57,7 @@ func RunAtMostOnce(t *testing.T, backend Backend) {
 	backend.run(t, "AtMostOnceIsUnknownAfterShutdown", atMostOnceIsUnknownAfterShutdown)
 	backend.run(t, "AtMostOnceDoesNotRunWhenShutdownInterruptsItsStart", atMostOnceDoesNotRunWhenShutdownInterruptsItsStart)
 	backend.run(t, "AtMostOnceIsRepeatedOnlyWithConfirmation", atMostOnceIsRepeatedOnlyWithConfirmation)
+	backend.run(t, "AtMostOnceDoesNotStartOnceCancelHasReturned", nothingStartsOnceCancelHasReturned(sdk.WithAtMostOnce()))
 	backend.run(t, "AtMostOnceRunsOnceWhenAnEarlierTurnEndsLate", lateTurnEndKeepsNewerClaim(sdk.WithAtMostOnce()))
 
 	for _, seed := range []uint64{1, 2, 3, 5, 8, 13} {

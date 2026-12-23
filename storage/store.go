@@ -127,6 +127,8 @@ type CommitTurnResult struct {
 	LeaseExpiresAt *time.Time
 
 	WokenBySignal bool
+
+	CancelRequested bool
 }
 
 type ListExecutionsFilter struct {

@@ -135,7 +135,7 @@ func sameInstant(a, b *time.Time) bool {
 }
 
 func sameCommitResult(a, b storage.CommitTurnResult) bool {
-	return a.NewVersion == b.NewVersion && a.Status == b.Status && a.WokenBySignal == b.WokenBySignal && sameInstant(a.LeaseExpiresAt, b.LeaseExpiresAt)
+	return a.NewVersion == b.NewVersion && a.Status == b.Status && a.WokenBySignal == b.WokenBySignal && a.CancelRequested == b.CancelRequested && sameInstant(a.LeaseExpiresAt, b.LeaseExpiresAt)
 }
 
 func sameLease(a, b storage.Execution) bool {

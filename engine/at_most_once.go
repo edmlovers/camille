@@ -11,6 +11,7 @@ import (
 
 const (
 	reasonNoOutcomeRecorded  = "the step started but no outcome was recorded"
+	reasonCanceledAtStart    = "the execution was canceled before the step ran"
 	reasonInterruptedAtStart = "the turn was interrupted right after recording the start, before the step ran"
 
 	detailStepNotAtMostOnce     = "the recorded step is at-most-once, but the workflow code runs it as an ordinary step"
@@ -39,6 +40,13 @@ func (w *WorkflowContext) recordOutcomeUnknown(stepKey string, attempt int, reas
 	w.record(ev)
 	w.logger.Error("camille: the outcome of an at-most-once step is unknown, it will not run again", "step", stepKey, "attempt", attempt, "reason", ev.Error)
 	return recordedStepError(ev)
+}
+
+func (w *WorkflowContext) stopCanceledAtStart(stepKey string, attempt int) {
+	stillDue := w.newStepEvent(storage.EventStepRetryScheduled, stepKey, attempt-1)
+	stillDue.Error = reasonCanceledAtStart
+	stillDue.WakeupAt = &stillDue.CreatedAt
+	panic(suspendRetry{event: stillDue, wakeupAt: stillDue.CreatedAt})
 }
 
 func (w *WorkflowContext) containPanic(stepKey string, fn func(context.Context) ([]byte, error)) func(context.Context) ([]byte, error) {

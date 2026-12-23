@@ -121,6 +121,7 @@ func (r CommitTurnRequest) resultOf(committed Execution) CommitTurnResult {
 	}
 	if r.KeepLease {
 		result.LeaseExpiresAt = committed.LeaseExpiresAt
+		result.CancelRequested = committed.CancelRequested
 	}
 	return result
 }
