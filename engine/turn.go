@@ -95,6 +95,7 @@ type turn struct {
 	worker   *worker
 	lease    *heldLease
 	logger   *slog.Logger
+	refused  *refusedCall
 }
 
 func (t *turn) isDraining() bool {
@@ -260,6 +261,17 @@ func (t *turn) play() ending {
 		limits:  cfg.Limits,
 	}
 	output, err, unwound := wctx.runWorkflow(workflow, t.exec.Input)
+	t.refused = wctx.guard.callRefusedAfterAStep()
+	end := t.endingOfWorkflow(wctx, output, err, unwound).afterRefusedCall(t.refused)
+	if end.commit != nil && end.commit.NewStatus == storage.StatusCompleted {
+		if reported, found := t.endingForReportedCall(journal, len(wctx.journal)); found {
+			return reported
+		}
+	}
+	return end
+}
+
+func (t *turn) endingOfWorkflow(wctx *WorkflowContext, output []byte, err error, unwound any) ending {
 	if unwound != nil {
 		return t.endingForPanic(wctx, unwound)
 	}
@@ -273,7 +285,7 @@ func (t *turn) play() ending {
 	if err != nil {
 		return failedEnding(err)
 	}
-	if err := cfg.Limits.CheckPayload(PayloadOutput, t.exec.WorkflowName, output); err != nil {
+	if err := t.worker.cfg.Limits.CheckPayload(PayloadOutput, t.exec.WorkflowName, output); err != nil {
 		return failedEnding(err)
 	}
 	return completedEnding(output)
@@ -299,6 +311,9 @@ func (t *turn) run() (leaseGone bool) {
 	start := clock.Now()
 	hooks.OnTurnStart(hookCtx, t.exec)
 	status, err := t.settle(t.play())
+	if t.refused != nil && !status.IsTerminal() {
+		t.reportRefusedCall(t.refused)
+	}
 	hooks.OnTurnEnd(hookCtx, t.exec, status, clock.Now().Sub(start), err)
 	return status != storage.StatusRunning || errors.Is(err, storage.ErrStaleLease) || errors.Is(err, storage.ErrNotFound)
 }

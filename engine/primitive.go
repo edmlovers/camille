@@ -8,10 +8,7 @@ import (
 	"sync"
 )
 
-const detailStrayPrimitive = "%s was called outside the goroutine that runs the workflow function"
-
 var (
-	errNestedPrimitive  = errors.New("camille: a workflow primitive was called inside a step or another primitive")
 	errWorkflowEnded    = errors.New("camille: a workflow primitive was called after the workflow had ended")
 	errPrimitiveAborted = errors.New("camille: the workflow goroutine exited inside a primitive")
 )
@@ -21,8 +18,10 @@ type primitiveGuard struct {
 	active  bool
 	outcome any
 
-	mu    sync.Mutex
-	stray string
+	mu      sync.Mutex
+	refused *refusedCall
+	ranStep bool
+	ended   bool
 }
 
 func newPrimitiveGuard() *primitiveGuard {
@@ -35,19 +34,13 @@ func currentGoroutine() string {
 	return string(bytes.Fields(header[:written])[1])
 }
 
-func (g *primitiveGuard) strayCall() string {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return g.stray
-}
-
 func (w *WorkflowContext) refuseStrayCall(operation string) {
-	w.guard.mu.Lock()
-	if w.guard.stray == "" {
-		w.guard.stray = operation
-	}
-	w.guard.mu.Unlock()
+	call := &refusedCall{detail: fmt.Sprintf(detailStrayPrimitive, operation)}
+	afterEnd := w.guard.refuse(call)
 	w.logger.Error("camille: refused a workflow primitive outside the workflow goroutine and ended the calling goroutine", "operation", operation)
+	if afterEnd && w.turn != nil && w.guard.hasRunStep() {
+		w.turn.reportRefusedCall(call)
+	}
 	runtime.Goexit()
 }
 
@@ -57,9 +50,11 @@ func (w *WorkflowContext) perform(operation string, primitive func()) {
 		w.refuseStrayCall(operation)
 	}
 	if guard.active {
-		panic(errNestedPrimitive)
+		call := &refusedCall{detail: fmt.Sprintf(detailNestedPrimitive, operation)}
+		guard.refuse(call)
+		panic(call)
 	}
-	w.endAfterStrayCall()
+	w.endAfterRefusedCall()
 	if guard.outcome != nil {
 		panic(guard.outcome)
 	}
@@ -83,22 +78,26 @@ func (w *WorkflowContext) perform(operation string, primitive func()) {
 		}
 	}()
 	primitive()
-	w.endAfterStrayCall()
+	w.endAfterRefusedCall()
 	if guard.outcome != nil {
 		panic(guard.outcome)
 	}
 	finished = true
 }
 
-func (w *WorkflowContext) endAfterStrayCall() {
-	operation := w.guard.strayCall()
-	if w.guard.outcome != nil || operation == "" {
+func (w *WorkflowContext) endAfterRefusedCall() {
+	call := w.guard.refusedCall()
+	if w.guard.outcome != nil || call == nil {
+		return
+	}
+	if w.guard.hasRunStep() {
+		w.guard.outcome = uncatchableFailure{err: call}
 		return
 	}
 	w.guard.outcome = abortDeterminism{err: &DeterminismError{
 		ExecutionID: w.exec.ID,
 		Seq:         w.nextSeq(),
-		Detail:      fmt.Sprintf(detailStrayPrimitive, operation),
+		Detail:      call.detail,
 	}}
 }
 
@@ -114,7 +113,8 @@ func isControlOutcome(recovered any) bool {
 func (w *WorkflowContext) runWorkflow(workflow WorkflowFunc, input []byte) (output []byte, err error, unwound any) {
 	w.guard = newPrimitiveGuard()
 	output, err, unwound = callWorkflow(workflow, w, input)
-	w.endAfterStrayCall()
+	w.guard.end()
+	w.endAfterRefusedCall()
 	if w.guard.outcome != nil {
 		return nil, nil, w.guard.outcome
 	}

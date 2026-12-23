@@ -340,10 +340,14 @@ func TestPrimitivesAreRefusedOutsideTheWorkflowGoroutine(t *testing.T) {
 				if late != nil {
 					<-late
 				}
-				want := map[string]storage.ExecutionStatus{"WhileIdle": storage.StatusPending, "DuringAStep": storage.StatusPending, "AfterTheEnd": storage.StatusCompleted}[during]
+				want := map[string]storage.ExecutionStatus{"WhileIdle": storage.StatusPending, "DuringAStep": storage.StatusFailed, "AfterTheEnd": storage.StatusCompleted}[during]
 				expectStatus(t, h, handle.ID, want)
 				h.Advance(time.Hour)
-				if during != "WhileIdle" {
+				switch during {
+				case "DuringAStep":
+					expectStatus(t, h, handle.ID, storage.StatusFailed)
+					expectEvents(t, h, handle.ID, storage.EventStepMisused)
+				case "AfterTheEnd":
 					expectStatus(t, h, handle.ID, storage.StatusCompleted)
 					expectEvents(t, h, handle.ID, storage.EventStepCompleted)
 				}

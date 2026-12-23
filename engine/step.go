@@ -14,6 +14,7 @@ type stepOutcome struct {
 	payload      []byte
 	resultLoss   error
 	err          error
+	refused      *refusedCall
 	interruption error
 	contextEnded bool
 }
@@ -86,14 +87,19 @@ func (w *WorkflowContext) attemptStep(stepKey string, attempt int, fn func(conte
 
 	start := w.clock.Now()
 	w.hooks.OnStepStart(stepCtx, w.exec.ID, stepKey, attempt)
+	w.guard.beginStep()
 	payload, err := fn(stepCtx)
-	outcome := stepOutcome{payload: payload, err: err}
+	outcome := stepOutcome{payload: payload, err: err, refused: w.guard.takeRefusedCall()}
 	if unencodable, succeeded := err.(*unencodableResult); succeeded {
 		outcome.err, outcome.resultLoss = nil, unencodable.err
 	} else if err == nil {
 		outcome.resultLoss = w.limits.CheckPayload(PayloadStepResult, stepKey, payload)
 	}
-	w.hooks.OnStepEnd(stepCtx, w.exec.ID, stepKey, attempt, w.clock.Now().Sub(start), cmp.Or(outcome.err, outcome.resultLoss))
+	reported := cmp.Or(outcome.err, outcome.resultLoss)
+	if outcome.refused != nil {
+		reported = outcome.refused
+	}
+	w.hooks.OnStepEnd(stepCtx, w.exec.ID, stepKey, attempt, w.clock.Now().Sub(start), reported)
 
 	outcome.interruption = interruptionOf(stepCtx)
 	outcome.contextEnded = stepCtx.Err() != nil
@@ -102,6 +108,8 @@ func (w *WorkflowContext) attemptStep(stepKey string, attempt int, fn func(conte
 
 func (w *WorkflowContext) recordStepOutcome(stepKey string, attempt int, opts StepOptions, outcome stepOutcome) ([]byte, error) {
 	switch {
+	case outcome.refused != nil:
+		return nil, w.recordRefusedCall(stepKey, attempt, opts.AtMostOnce, outcome.refused)
 	case outcome.lostLease():
 		panic(interrupted{cause: outcome.interruption})
 	case outcome.resultLoss != nil:
