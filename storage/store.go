@@ -23,26 +23,35 @@ func (s ExecutionStatus) IsTerminal() bool {
 }
 
 type Execution struct {
-	ID              string
-	WorkflowName    string
-	Queue           string
-	IdempotencyKey  string
-	Status          ExecutionStatus
-	Version         int64
-	LeaseOwner      string
-	LeaseToken      int64
-	LeaseExpiresAt  *time.Time
-	WakeupAt        *time.Time
-	WaitingSignal   string
-	Attempt         int
-	MaxAttempts     int
-	CancelRequested bool
-	LastCommitID    string
-	Input           []byte
-	Output          []byte
-	Error           string
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	ID               string
+	WorkflowName     string
+	Queue            string
+	IdempotencyKey   string
+	Status           ExecutionStatus
+	Version          int64
+	LeaseOwner       string
+	LeaseToken       int64
+	LeaseExpiresAt   *time.Time
+	WakeupAt         *time.Time
+	WaitingSignal    string
+	Attempt          int
+	MaxAttempts      int
+	CancelRequested  bool
+	LastCommitID     string
+	LastCommitStatus ExecutionStatus
+	Input            []byte
+	Output           []byte
+	Error            string
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+}
+
+func (e Execution) IsLeasedUnder(leaseToken int64) bool {
+	return e.Status == StatusRunning && e.LeaseToken == leaseToken
+}
+
+func (e Execution) attemptsExhausted() bool {
+	return e.MaxAttempts > 0 && e.Attempt >= e.MaxAttempts
 }
 
 type EventType string
@@ -112,6 +121,7 @@ type CommitTurnRequest struct {
 
 type CommitTurnResult struct {
 	NewVersion     int64
+	Status         ExecutionStatus
 	LeaseExpiresAt *time.Time
 
 	WokenBySignal bool

@@ -300,4 +300,112 @@ func runCommitCases(t *testing.T, newStore Factory, baseTime time.Time) {
 			t.Fatalf("expected canceled, got %s", got.Status)
 		}
 	})
+
+	for name, tc := range map[string]struct {
+		requested   storage.ExecutionStatus
+		count       bool
+		maxAttempts int
+		before      func(t *testing.T, store storage.Store)
+		want        storage.ExecutionStatus
+	}{
+		"Checkpoint":                {requested: storage.StatusRunning, want: storage.StatusRunning},
+		"CheckpointWhileCanceling":  {requested: storage.StatusRunning, before: cancelExec, want: storage.StatusRunning},
+		"Parked":                    {requested: storage.StatusWaiting, want: storage.StatusWaiting},
+		"WokenByBufferedSignal":     {requested: storage.StatusWaiting, before: signalExec, want: storage.StatusPending},
+		"CanceledWhileParking":      {requested: storage.StatusWaiting, before: cancelExec, want: storage.StatusCanceled},
+		"SignaledAndCanceled":       {requested: storage.StatusWaiting, before: signalAndCancelExec, want: storage.StatusCanceled},
+		"Released":                  {requested: storage.StatusPending, want: storage.StatusPending},
+		"CountedRelease":            {requested: storage.StatusPending, count: true, maxAttempts: 2, want: storage.StatusPending},
+		"LastCountedRelease":        {requested: storage.StatusPending, count: true, maxAttempts: 1, want: storage.StatusFailed},
+		"CanceledLastRelease":       {requested: storage.StatusPending, count: true, maxAttempts: 1, before: cancelExec, want: storage.StatusCanceled},
+		"Completed":                 {requested: storage.StatusCompleted, want: storage.StatusCompleted},
+		"CompletedDespiteCanceling": {requested: storage.StatusCompleted, before: cancelExec, want: storage.StatusCompleted},
+		"Failed":                    {requested: storage.StatusFailed, want: storage.StatusFailed},
+	} {
+		t.Run("CommitReportsWrittenStatus/"+name, func(t *testing.T) {
+			store := newStore(t, NewManualClock(baseTime))
+			createExecution(t, store, storage.Execution{ID: "exec", MaxAttempts: tc.maxAttempts})
+			req := releaseRequest(claimOne(t, store, "w1"), "commit")
+			req.NewStatus = tc.requested
+			req.CountAttempt = tc.count
+			if tc.requested == storage.StatusRunning {
+				req.KeepLease, req.LeaseTTL = true, testLeaseTTL
+			}
+			if tc.requested == storage.StatusWaiting {
+				req.WaitingSignal = "go"
+			}
+			if tc.before != nil {
+				tc.before(t, store)
+			}
+			first := mustCommit(t, store, req)
+			if got := getExecution(t, store, "exec"); first.Status != tc.want || got.Status != tc.want || got.LastCommitStatus != tc.want {
+				t.Fatalf("expected %s, got %+v and stored status %s", tc.want, first, got.Status)
+			}
+			if resent := mustCommit(t, store, req); !sameCommitResult(first, resent) {
+				t.Fatalf("expected resend result %+v, got %+v", first, resent)
+			}
+		})
+	}
+
+	t.Run("ResendReportsWrittenStatusAfterLaterChanges", func(t *testing.T) {
+		clock := NewManualClock(baseTime)
+		store := newStore(t, clock)
+		createExecution(t, store, storage.Execution{ID: "exec", MaxAttempts: 1})
+		park := releaseRequest(claimOne(t, store, "w1"), "park")
+		park.NewStatus = storage.StatusWaiting
+		park.WaitingSignal = "go"
+		parked := mustCommit(t, store, park)
+		expectSameAnswer := func(after string) {
+			t.Helper()
+			if resent := mustCommit(t, store, park); resent.Status != storage.StatusWaiting || !sameCommitResult(parked, resent) {
+				t.Fatalf("expected resend result %+v after %s, got %+v", parked, after, resent)
+			}
+		}
+		signalExec(t, store)
+		expectSameAnswer("a signal")
+		claimOne(t, store, "w2")
+		expectSameAnswer("another claim")
+		clock.Advance(testLeaseTTL)
+		recoverExpired(t, store, 1)
+		expectSameAnswer("the last attempt failed")
+		if err := store.RetryExecution(ctx, "exec", storage.RetryRequest{ID: "r"}); err != nil {
+			t.Fatal(err)
+		}
+		mustCancel(t, store, "exec")
+		expectSameAnswer("a retry and a cancellation")
+	})
+
+	t.Run("SignalConsumedByTheParkingCommitDoesNotWakeIt", func(t *testing.T) {
+		for remaining, want := range []storage.ExecutionStatus{storage.StatusWaiting, storage.StatusPending} {
+			store := newStore(t, NewManualClock(baseTime))
+			createExecution(t, store, storage.Execution{ID: "exec"})
+			park := releaseRequest(claimOne(t, store, "w1"), "park")
+			for i := range remaining + 1 {
+				mustDeliver(t, store, "exec", storage.Signal{ID: fmt.Sprint("s", i), Name: "go"})
+			}
+			park.NewStatus = storage.StatusWaiting
+			park.WaitingSignal = "go"
+			park.Events = []storage.JournalEvent{{Seq: 1, Type: storage.EventSignalReceived, StepKey: "go"}}
+			park.ConsumeSignal = &storage.SignalConsumption{ID: "s0", Seq: 1}
+			if got := mustCommit(t, store, park); got.Status != want || got.WokenBySignal != (want == storage.StatusPending) {
+				t.Fatalf("expected %s with %d signals left, got %+v", want, remaining, got)
+			}
+		}
+	})
+}
+
+func cancelExec(t *testing.T, store storage.Store) {
+	t.Helper()
+	mustCancel(t, store, "exec")
+}
+
+func signalExec(t *testing.T, store storage.Store) {
+	t.Helper()
+	mustDeliver(t, store, "exec", storage.Signal{ID: "s1", Name: "go"})
+}
+
+func signalAndCancelExec(t *testing.T, store storage.Store) {
+	t.Helper()
+	signalExec(t, store)
+	cancelExec(t, store)
 }

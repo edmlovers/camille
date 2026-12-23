@@ -248,7 +248,7 @@ func (s *Store) RenewLease(ctx context.Context, execID string, leaseToken int64,
 	if !ok {
 		return storage.ErrNotFound
 	}
-	if exec.Status != storage.StatusRunning || exec.LeaseToken != leaseToken {
+	if !exec.IsLeasedUnder(leaseToken) {
 		return storage.ErrStaleLease
 	}
 	if exec.CancelRequested {
@@ -260,19 +260,6 @@ func (s *Store) RenewLease(ctx context.Context, execID string, leaseToken int64,
 	exec.LeaseExpiresAt = &expires
 	exec.UpdatedAt = now
 	return nil
-}
-
-func resendResult(exec *storage.Execution, req storage.CommitTurnRequest) (storage.CommitTurnResult, error) {
-	result := storage.CommitTurnResult{NewVersion: req.ExpectedVersion + 1}
-	if req.KeepLease {
-		if exec.Status != storage.StatusRunning || exec.LeaseToken != req.LeaseToken {
-			return storage.CommitTurnResult{}, storage.ErrStaleLease
-		}
-		result.LeaseExpiresAt = cloneTimePtr(exec.LeaseExpiresAt)
-		return result, nil
-	}
-	result.WokenBySignal = req.WaitingSignal != "" && exec.Status == storage.StatusPending
-	return result, nil
 }
 
 func (s *Store) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (storage.CommitTurnResult, error) {
@@ -290,11 +277,15 @@ func (s *Store) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (
 	if !ok {
 		return storage.CommitTurnResult{}, storage.ErrNotFound
 	}
-	if exec.LastCommitID == req.CommitID {
-		return resendResult(exec, req)
+	now := s.clock.Now()
+	resolved, err := req.Resolve(cloneExecution(exec), s.hasOtherUnconsumedSignal(req), now)
+	if err != nil {
+		return storage.CommitTurnResult{}, err
 	}
-	if exec.Status != storage.StatusRunning || exec.LeaseToken != req.LeaseToken || exec.Version != req.ExpectedVersion {
-		return storage.CommitTurnResult{}, storage.ErrStaleLease
+	result := resolved.Result
+	result.LeaseExpiresAt = cloneTimePtr(result.LeaseExpiresAt)
+	if resolved.AlreadyApplied {
+		return result, nil
 	}
 
 	existingEvents := s.journals[req.ExecutionID]
@@ -320,8 +311,6 @@ func (s *Store) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (
 		}
 	}
 
-	now := s.clock.Now()
-
 	for _, ev := range req.Events {
 		cp := cloneEvent(ev)
 		cp.ExecutionID = req.ExecutionID
@@ -335,71 +324,15 @@ func (s *Store) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (
 		s.signals[req.ExecutionID][consumeIdx].ConsumedSeq = req.ConsumeSignal.Seq
 	}
 
-	wokenBySignal := false
-	newStatus := req.NewStatus
-	wakeupAt := cloneTimePtr(req.WakeupAt)
-	waitingSignal := req.WaitingSignal
+	*exec = cloneExecution(&resolved.Execution)
+	return result, nil
+}
 
-	if newStatus == storage.StatusWaiting && waitingSignal != "" {
-		for _, sig := range s.signals[req.ExecutionID] {
-			if sig.Name == waitingSignal && sig.ConsumedSeq == 0 {
-				newStatus = storage.StatusPending
-				wakeupAt = nil
-				waitingSignal = ""
-				wokenBySignal = true
-				break
-			}
-		}
-	}
-
-	if len(req.Events) > 0 {
-		exec.Attempt = 0
-	}
-
-	failure := req.Error
-	if exec.CancelRequested && !req.KeepLease && !newStatus.IsTerminal() {
-		newStatus = storage.StatusCanceled
-	} else if req.CountAttempt {
-		exec.Attempt++
-		if attemptsExhausted(exec) {
-			newStatus = storage.StatusFailed
-			failure = fmt.Sprintf("max execution attempts (%d) exceeded: %s", exec.MaxAttempts, req.Error)
-		}
-	}
-	if newStatus.IsTerminal() {
-		wakeupAt = nil
-		waitingSignal = ""
-	}
-
-	exec.Status = newStatus
-	exec.WakeupAt = wakeupAt
-	exec.WaitingSignal = waitingSignal
-	if req.Output != nil {
-		exec.Output = cloneBytes(req.Output)
-	}
-	if failure != "" && newStatus.IsTerminal() {
-		exec.Error = failure
-	}
-	exec.LastCommitID = req.CommitID
-
-	var leaseExpires *time.Time
-	if req.KeepLease {
-		exp := now.Add(req.LeaseTTL)
-		exec.LeaseExpiresAt = &exp
-		leaseExpires = cloneTimePtr(&exp)
-	} else {
-		exec.LeaseOwner = ""
-		exec.LeaseExpiresAt = nil
-	}
-
-	exec.Version++
-	exec.UpdatedAt = now
-
-	return storage.CommitTurnResult{
-		NewVersion:     exec.Version,
-		LeaseExpiresAt: leaseExpires,
-		WokenBySignal:  wokenBySignal,
-	}, nil
+func (s *Store) hasOtherUnconsumedSignal(req storage.CommitTurnRequest) bool {
+	return slices.ContainsFunc(s.signals[req.ExecutionID], func(sig storage.Signal) bool {
+		consumed := req.ConsumeSignal != nil && req.ConsumeSignal.ID == sig.ID
+		return sig.Name == req.WaitingSignal && sig.ConsumedSeq == 0 && !consumed
+	})
 }
 
 func (s *Store) DeliverSignal(ctx context.Context, execID string, sig storage.Signal) error {

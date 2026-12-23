@@ -1,6 +1,9 @@
 package storage
 
-import "fmt"
+import (
+	"fmt"
+	"time"
+)
 
 func (r CommitTurnRequest) Validate() error {
 	if r.CommitID == "" {
@@ -30,4 +33,83 @@ func (r CommitTurnRequest) Validate() error {
 		return fmt.Errorf("%w: a commit with journal events is progress and cannot count an attempt", ErrInvalidTransition)
 	}
 	return nil
+}
+
+type CommitResolution struct {
+	Execution      Execution
+	Result         CommitTurnResult
+	AlreadyApplied bool
+}
+
+func (r CommitTurnRequest) Resolve(current Execution, anotherSignalBuffered bool, now time.Time) (CommitResolution, error) {
+	if current.LastCommitID == r.CommitID {
+		return r.resolveResend(current)
+	}
+	if !current.IsLeasedUnder(r.LeaseToken) || current.Version != r.ExpectedVersion {
+		return CommitResolution{}, ErrStaleLease
+	}
+
+	next := current
+	next.Status = r.NewStatus
+	next.WakeupAt = r.WakeupAt
+	next.WaitingSignal = r.WaitingSignal
+	if r.WaitingSignal != "" && anotherSignalBuffered {
+		next.Status = StatusPending
+		next.WakeupAt = nil
+		next.WaitingSignal = ""
+	}
+	if len(r.Events) > 0 {
+		next.Attempt = 0
+	}
+	failure := r.Error
+	if current.CancelRequested && !r.KeepLease && !next.Status.IsTerminal() {
+		next.Status = StatusCanceled
+	} else if r.CountAttempt {
+		next.Attempt++
+		if next.attemptsExhausted() {
+			next.Status = StatusFailed
+			failure = fmt.Sprintf("max execution attempts (%d) exceeded: %s", next.MaxAttempts, r.Error)
+		}
+	}
+	if next.Status.IsTerminal() {
+		next.WakeupAt = nil
+		next.WaitingSignal = ""
+		if failure != "" {
+			next.Error = failure
+		}
+	}
+	if r.Output != nil {
+		next.Output = r.Output
+	}
+	if r.KeepLease {
+		expires := now.Add(r.LeaseTTL)
+		next.LeaseExpiresAt = &expires
+	} else {
+		next.LeaseOwner = ""
+		next.LeaseExpiresAt = nil
+	}
+	next.LastCommitID = r.CommitID
+	next.LastCommitStatus = next.Status
+	next.Version++
+	next.UpdatedAt = now
+	return CommitResolution{Execution: next, Result: r.resultOf(next)}, nil
+}
+
+func (r CommitTurnRequest) resolveResend(current Execution) (CommitResolution, error) {
+	if r.KeepLease && !current.IsLeasedUnder(r.LeaseToken) {
+		return CommitResolution{}, ErrStaleLease
+	}
+	return CommitResolution{Execution: current, Result: r.resultOf(current), AlreadyApplied: true}, nil
+}
+
+func (r CommitTurnRequest) resultOf(committed Execution) CommitTurnResult {
+	result := CommitTurnResult{
+		NewVersion:    r.ExpectedVersion + 1,
+		Status:        committed.LastCommitStatus,
+		WokenBySignal: r.WaitingSignal != "" && committed.LastCommitStatus == StatusPending,
+	}
+	if r.KeepLease {
+		result.LeaseExpiresAt = committed.LeaseExpiresAt
+	}
+	return result
 }

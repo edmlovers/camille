@@ -14,14 +14,14 @@ import (
 
 const executionColumns = `id, workflow_name, queue, idempotency_key, status, version,
 	lease_owner, lease_token, lease_expires_at, wakeup_at, waiting_signal,
-	attempt, max_attempts, cancel_requested, last_commit_id,
+	attempt, max_attempts, cancel_requested, last_commit_id, last_commit_status,
 	input, output, error, created_at, updated_at`
 
 func scanExecution(row pgx.CollectableRow) (storage.Execution, error) {
 	var e storage.Execution
 	err := row.Scan(&e.ID, &e.WorkflowName, &e.Queue, &e.IdempotencyKey, &e.Status, &e.Version,
 		&e.LeaseOwner, &e.LeaseToken, &e.LeaseExpiresAt, &e.WakeupAt, &e.WaitingSignal,
-		&e.Attempt, &e.MaxAttempts, &e.CancelRequested, &e.LastCommitID,
+		&e.Attempt, &e.MaxAttempts, &e.CancelRequested, &e.LastCommitID, &e.LastCommitStatus,
 		&e.Input, &e.Output, &e.Error, &e.CreatedAt, &e.UpdatedAt)
 	if err != nil {
 		return storage.Execution{}, err
@@ -65,12 +65,12 @@ func insertExecutionIfAbsent(ctx context.Context, tx pgx.Tx, exec storage.Execut
 	}
 	return queryExecution(ctx, tx, `
 		INSERT INTO camille_executions (`+executionColumns+`)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
 		ON CONFLICT (id) DO NOTHING
 		RETURNING `+executionColumns,
 		exec.ID, exec.WorkflowName, exec.Queue, exec.IdempotencyKey, exec.Status, exec.Version,
 		exec.LeaseOwner, exec.LeaseToken, toStoredTimePtr(exec.LeaseExpiresAt), toStoredTimePtr(exec.WakeupAt), exec.WaitingSignal,
-		exec.Attempt, exec.MaxAttempts, exec.CancelRequested, exec.LastCommitID,
+		exec.Attempt, exec.MaxAttempts, exec.CancelRequested, exec.LastCommitID, exec.LastCommitStatus,
 		exec.Input, exec.Output, exec.Error, toStoredTime(exec.CreatedAt), now)
 }
 
@@ -142,34 +142,19 @@ func (s *Store) ListExecutions(ctx context.Context, filter storage.ListExecution
 	return executions, describe("list executions", err)
 }
 
-type lockedExecution struct {
-	status          storage.ExecutionStatus
-	version         int64
-	leaseToken      int64
-	leaseExpiresAt  *time.Time
-	waitingSignal   string
-	attempt         int
-	maxAttempts     int
-	cancelRequested bool
-	lastCommitID    string
-}
-
-func (e lockedExecution) isLeasedUnder(leaseToken int64) bool {
-	return e.status == storage.StatusRunning && e.leaseToken == leaseToken
-}
-
-func lockExecution(ctx context.Context, tx pgx.Tx, execID string) (lockedExecution, error) {
-	var e lockedExecution
+func lockExecution(ctx context.Context, tx pgx.Tx, execID string) (storage.Execution, error) {
+	e := storage.Execution{ID: execID}
 	err := tx.QueryRow(ctx, `
-		SELECT status, version, lease_token, lease_expires_at, waiting_signal,
-			attempt, max_attempts, cancel_requested, last_commit_id
+		SELECT status, version, lease_owner, lease_token, lease_expires_at, wakeup_at, waiting_signal,
+			attempt, max_attempts, cancel_requested, last_commit_id, last_commit_status, error
 		FROM camille_executions WHERE id = $1 FOR UPDATE`, execID).
-		Scan(&e.status, &e.version, &e.leaseToken, &e.leaseExpiresAt, &e.waitingSignal,
-			&e.attempt, &e.maxAttempts, &e.cancelRequested, &e.lastCommitID)
+		Scan(&e.Status, &e.Version, &e.LeaseOwner, &e.LeaseToken, &e.LeaseExpiresAt, &e.WakeupAt, &e.WaitingSignal,
+			&e.Attempt, &e.MaxAttempts, &e.CancelRequested, &e.LastCommitID, &e.LastCommitStatus, &e.Error)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return lockedExecution{}, storage.ErrNotFound
+		return storage.Execution{}, storage.ErrNotFound
 	}
-	e.leaseExpiresAt = toStoredTimePtr(e.leaseExpiresAt)
+	e.LeaseExpiresAt = toStoredTimePtr(e.LeaseExpiresAt)
+	e.WakeupAt = toStoredTimePtr(e.WakeupAt)
 	return e, err
 }
 
@@ -188,10 +173,10 @@ func requireExecution(ctx context.Context, q querier, execID string) error {
 func (s *Store) CancelExecution(ctx context.Context, execID string) error {
 	return s.inTx(ctx, "cancel execution", func(tx pgx.Tx) error {
 		exec, err := lockExecution(ctx, tx, execID)
-		if err != nil || exec.status.IsTerminal() {
+		if err != nil || exec.Status.IsTerminal() {
 			return err
 		}
-		if exec.status == storage.StatusRunning {
+		if exec.Status == storage.StatusRunning {
 			_, err = tx.Exec(ctx, `
 				UPDATE camille_executions SET cancel_requested = true, updated_at = $2
 				WHERE id = $1`, execID, s.now())
@@ -220,7 +205,7 @@ func (s *Store) RetryExecution(ctx context.Context, execID string, retry storage
 			return err
 		}
 		now := s.now()
-		marker, alreadyApplied, err := retry.Resolve(execID, exec.status, outline, now)
+		marker, alreadyApplied, err := retry.Resolve(execID, exec.Status, outline, now)
 		if err != nil || alreadyApplied {
 			return err
 		}

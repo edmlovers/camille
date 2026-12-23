@@ -106,6 +106,20 @@ func mustCommit(t *testing.T, store storage.Store, req storage.CommitTurnRequest
 	return res
 }
 
+func mustDeliver(t *testing.T, store storage.Store, execID string, sig storage.Signal) {
+	t.Helper()
+	if err := store.DeliverSignal(context.Background(), execID, sig); err != nil {
+		t.Fatalf("DeliverSignal(%s): %v", sig.ID, err)
+	}
+}
+
+func mustCancel(t *testing.T, store storage.Store, execID string) {
+	t.Helper()
+	if err := store.CancelExecution(context.Background(), execID); err != nil {
+		t.Fatalf("CancelExecution(%s): %v", execID, err)
+	}
+}
+
 func expectCommitError(t *testing.T, store storage.Store, req storage.CommitTurnRequest, want error) {
 	t.Helper()
 	if _, err := store.CommitTurn(context.Background(), req); !errors.Is(err, want) {
@@ -121,7 +135,7 @@ func sameInstant(a, b *time.Time) bool {
 }
 
 func sameCommitResult(a, b storage.CommitTurnResult) bool {
-	return a.NewVersion == b.NewVersion && a.WokenBySignal == b.WokenBySignal && sameInstant(a.LeaseExpiresAt, b.LeaseExpiresAt)
+	return a.NewVersion == b.NewVersion && a.Status == b.Status && a.WokenBySignal == b.WokenBySignal && sameInstant(a.LeaseExpiresAt, b.LeaseExpiresAt)
 }
 
 func sameLease(a, b storage.Execution) bool {

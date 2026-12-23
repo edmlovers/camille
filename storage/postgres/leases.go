@@ -120,10 +120,10 @@ func (s *Store) RenewLease(ctx context.Context, execID string, leaseToken int64,
 		if err != nil {
 			return err
 		}
-		if !exec.isLeasedUnder(leaseToken) {
+		if !exec.IsLeasedUnder(leaseToken) {
 			return storage.ErrStaleLease
 		}
-		if exec.cancelRequested {
+		if exec.CancelRequested {
 			return storage.ErrExecutionCanceled
 		}
 		now := s.now()

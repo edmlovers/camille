@@ -24,12 +24,19 @@ func isSignalAccepted(ctx context.Context, tx pgx.Tx, execID string, signalID st
 	return accepted, err
 }
 
-func hasUnconsumedSignal(ctx context.Context, tx pgx.Tx, execID string, name string) (bool, error) {
+func hasOtherUnconsumedSignal(ctx context.Context, tx pgx.Tx, req storage.CommitTurnRequest) (bool, error) {
+	if req.WaitingSignal == "" {
+		return false, nil
+	}
+	consumedID := ""
+	if req.ConsumeSignal != nil {
+		consumedID = req.ConsumeSignal.ID
+	}
 	var buffered bool
 	err := tx.QueryRow(ctx, `
 		SELECT EXISTS (
-			SELECT 1 FROM camille_signals WHERE execution_id = $1 AND name = $2 AND consumed_seq = 0
-		)`, execID, name).Scan(&buffered)
+			SELECT 1 FROM camille_signals WHERE execution_id = $1 AND name = $2 AND consumed_seq = 0 AND id <> $3
+		)`, req.ExecutionID, req.WaitingSignal, consumedID).Scan(&buffered)
 	return buffered, err
 }
 
@@ -55,7 +62,7 @@ func (s *Store) DeliverSignal(ctx context.Context, execID string, sig storage.Si
 		if err != nil {
 			return err
 		}
-		if exec.status.IsTerminal() {
+		if exec.Status.IsTerminal() {
 			accepted, err := isSignalAccepted(ctx, tx, execID, sig.ID)
 			if err == nil && !accepted {
 				return storage.ErrExecutionFinished
@@ -75,7 +82,7 @@ func (s *Store) DeliverSignal(ctx context.Context, execID string, sig storage.Si
 		if err != nil || inserted.RowsAffected() == 0 {
 			return err
 		}
-		if exec.status != storage.StatusWaiting || exec.waitingSignal != sig.Name {
+		if exec.Status != storage.StatusWaiting || exec.WaitingSignal != sig.Name {
 			return nil
 		}
 		_, err = tx.Exec(ctx, `

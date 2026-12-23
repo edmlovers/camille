@@ -105,14 +105,14 @@ func (t *turn) isDraining() bool {
 	}
 }
 
-func (t *turn) commit(req storage.CommitTurnRequest) error {
+func (t *turn) commit(req storage.CommitTurnRequest) (storage.ExecutionStatus, error) {
 	req.ExecutionID = t.exec.ID
 	req.CommitID = rand.Text()
 	req.LeaseToken = t.exec.LeaseToken
 	req.ExpectedVersion = t.version
 	result, err := t.worker.checkpointer.submit(req, t.logger)
 	if err != nil {
-		return err
+		return "", err
 	}
 	t.version = result.NewVersion
 	if len(req.Events) > 0 {
@@ -123,7 +123,7 @@ func (t *turn) commit(req storage.CommitTurnRequest) error {
 	if result.WokenBySignal {
 		t.worker.wake()
 	}
-	return nil
+	return result.Status, nil
 }
 
 func (t *turn) warnAboutJournal(added []storage.JournalEvent) {
@@ -153,13 +153,14 @@ func lastProgress(exec storage.Execution, journal []storage.JournalEvent) time.T
 }
 
 func (t *turn) checkpoint(events []storage.JournalEvent, consume *storage.SignalConsumption) error {
-	return t.commit(storage.CommitTurnRequest{
+	_, err := t.commit(storage.CommitTurnRequest{
 		NewStatus:     storage.StatusRunning,
 		KeepLease:     true,
 		LeaseTTL:      t.worker.cfg.LeaseTTL,
 		Events:        events,
 		ConsumeSignal: consume,
 	})
+	return err
 }
 
 func (t *turn) loadJournal() ([]storage.JournalEvent, error) {
@@ -273,13 +274,9 @@ func (t *turn) play() (end ending) {
 
 func (t *turn) settle(end ending) (storage.ExecutionStatus, error) {
 	for end.commit != nil {
-		attempt := t.attempt + 1
-		err := t.commit(*end.commit)
+		status, err := t.commit(*end.commit)
 		if err == nil {
-			if end.commit.CountAttempt && t.exec.MaxAttempts > 0 && attempt >= t.exec.MaxAttempts {
-				return storage.StatusFailed, end.err
-			}
-			return end.commit.NewStatus, end.err
+			return status, end.err
 		}
 		t.logger.Error("camille: the store rejected the end of a turn", "status", end.commit.NewStatus, "rejection", err, "error", end.commit.Error)
 		end = end.afterRejection(err)
