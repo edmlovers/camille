@@ -1,6 +1,7 @@
 package durabletest_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -106,45 +107,23 @@ func (s storeWithReadHook) ListUnconsumedSignals(ctx context.Context, execID str
 	return s.Store.ListUnconsumedSignals(ctx, execID, name)
 }
 
-func TestPrimitiveRefusedAfterItsStepReturnedNeverLetsTheExecutionComplete(t *testing.T) {
-	type late struct {
-		h    *durabletest.Harness
-		call func()
-	}
-	for name, tc := range map[string]struct {
-		afterCharge func(l late, ctx *sdk.Context)
-		afterTurn   func(l late)
-	}{
-		"BeforeTheNextStep": {afterCharge: func(l late, _ *sdk.Context) { l.call() }},
-		"WhileWaitingForASignal": {afterCharge: func(_ late, ctx *sdk.Context) {
+func TestPrimitiveRefusedAfterItsStepReturnedInTheSameTurnFailsTheExecution(t *testing.T) {
+	for name, afterCharge := range map[string]func(callNow func(), ctx *sdk.Context){
+		"BeforeTheNextStep": func(callNow func(), _ *sdk.Context) { callNow() },
+		"WhileWaitingForASignal": func(_ func(), ctx *sdk.Context) {
 			_, _ = sdk.WaitForEvent[int](ctx, "go", sdk.WithWaitTimeout(time.Second))
-		}},
-		"WhileARetryIsScheduled": {afterCharge: func(l late, ctx *sdk.Context) {
-			defer l.call()
-			_, _ = sdk.Step(ctx, "flaky", func(context.Context) (int, error) { return 0, errors.New("busy") }, sdk.WithRetry(sdk.RetryPolicy{MaxAttempts: 2}))
-		}},
-		"WhileParked": {
-			afterCharge: func(_ late, ctx *sdk.Context) { sdk.Sleep(ctx, time.Second) },
-			afterTurn:   func(l late) { l.call() },
 		},
-		"BeforeTheLeaseIsLost": {afterCharge: func(l late, ctx *sdk.Context) {
-			_, _ = sdk.Step(ctx, "slow", func(context.Context) (int, error) {
-				if l.h.Clock.Now().Year() == 2026 {
-					l.call()
-					l.h.Clock.Advance(366 * 24 * time.Hour)
-					_, err := l.h.Store.RecoverExpired(context.Background(), storage.DefaultQueue, 1)
-					return 1, err
-				}
-				return 1, nil
-			})
-		}},
+		"WhileARetryIsScheduled": func(callNow func(), ctx *sdk.Context) {
+			defer callNow()
+			_, _ = sdk.Step(ctx, "flaky", func(context.Context) (int, error) { return 0, errors.New("busy") }, sdk.WithRetry(sdk.RetryPolicy{MaxAttempts: 2}))
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			h := durabletest.New(t)
 			charges, receipts, ships := 0, 0, 0
 			var once sync.Once
 			release, refused := make(chan struct{}), make(chan struct{})
-			l := late{h: h, call: func() { once.Do(func() { close(release); <-refused }) }}
+			callNow := func() { once.Do(func() { close(release); <-refused }) }
 			wf := sdk.NewWorkflow("order", func(ctx *sdk.Context, _ struct{}) (string, error) {
 				_, _ = sdk.Step(ctx, "charge", func(context.Context) (int, error) {
 					charges++
@@ -155,13 +134,13 @@ func TestPrimitiveRefusedAfterItsStepReturnedNeverLetsTheExecutionComplete(t *te
 					}()
 					return 1, nil
 				})
-				tc.afterCharge(l, ctx)
+				afterCharge(callNow, ctx)
 				_, err := sdk.Step(ctx, "ship", func(context.Context) (int, error) { ships++; return 1, nil })
 				return "shipped", err
 			})
 			var store storage.Store = h.Store
 			if name == "WhileWaitingForASignal" {
-				store = storeWithReadHook{Store: h.Store, beforeSignalRead: l.call}
+				store = storeWithReadHook{Store: h.Store, beforeSignalRead: callNow}
 			}
 			first := engine.NewEmbedded(store, engine.Config{Clock: h.Clock, Logger: slog.New(slog.DiscardHandler)})
 			sdk.Register(first, wf)
@@ -169,9 +148,6 @@ func TestPrimitiveRefusedAfterItsStepReturnedNeverLetsTheExecutionComplete(t *te
 			handle := durabletest.Start(h, wf, struct{}{})
 			if n, err := first.ProcessOnce(context.Background(), 1); n != 1 || err != nil {
 				t.Fatalf("ProcessOnce: n=%d err=%v", n, err)
-			}
-			if tc.afterTurn != nil {
-				tc.afterTurn(l)
 			}
 			h.Drain()
 			h.Advance(time.Hour)
@@ -190,42 +166,73 @@ func TestPrimitiveRefusedAfterItsStepReturnedNeverLetsTheExecutionComplete(t *te
 	}
 }
 
-func TestPrimitiveRefusedInAWorkflowGoroutineWhileParkedFailsTheExecution(t *testing.T) {
-	for name, duringTurn := range map[string]bool{"BeforeTheTurnEnds": true, "AfterTheTurnEnded": false} {
-		t.Run(name, func(t *testing.T) {
-			h := durabletest.New(t)
-			emails, turns := 0, 0
-			release, refused := make(chan struct{}), make(chan struct{})
-			callNow := func() { close(release); <-refused }
-			wf := sdk.NewWorkflow("order", func(ctx *sdk.Context, _ struct{}) (string, error) {
-				turns++
-				if turns == 1 {
-					go func() {
-						defer close(refused)
-						<-release
-						_, _ = sdk.Step(ctx, "email", func(context.Context) (int, error) { emails++; return 1, nil })
-					}()
-				}
-				if duringTurn && turns == 1 {
-					defer callNow()
-				}
-				sdk.Sleep(ctx, time.Minute)
-				return "done", nil
-			})
-			durabletest.Register(h, wf)
-			handle := durabletest.Start(h, wf, struct{}{})
-			h.Drain()
-			if !duringTurn {
-				callNow()
-			}
-			h.Advance(time.Hour)
-			exec := expectStatus(t, h, handle.ID, storage.StatusFailed)
-			if emails != 0 || !strings.Contains(exec.Error, `Step "email"`) {
-				t.Fatalf("expected a failure naming the refused email, got %d emails and %q", emails, exec.Error)
-			}
-			mustRetry(t, h, handle.ID)
-			h.Advance(time.Hour)
-			mustResult(t, handle, "done")
-		})
+func lateEmail(refused chan struct{}, release <-chan struct{}, turns *int, whileParking func()) sdk.WorkflowDef[struct{}, string] {
+	return sdk.NewWorkflow("order", func(ctx *sdk.Context, _ struct{}) (string, error) {
+		*turns++
+		if *turns == 1 {
+			go func() {
+				defer close(refused)
+				<-release
+				_, _ = sdk.Step(ctx, "email", func(context.Context) (int, error) { return 1, nil })
+			}()
+			defer whileParking()
+		}
+		sdk.Sleep(ctx, time.Minute)
+		return "done", nil
+	})
+}
+
+func TestPrimitiveRefusedInAWorkflowGoroutineWhileParkingFailsTheExecution(t *testing.T) {
+	h := durabletest.New(t)
+	turns := 0
+	release, refused := make(chan struct{}), make(chan struct{})
+	wf := lateEmail(refused, release, &turns, func() { close(release); <-refused })
+	durabletest.Register(h, wf)
+	handle := durabletest.Start(h, wf, struct{}{})
+	h.Drain()
+	if exec := expectStatus(t, h, handle.ID, storage.StatusFailed); !strings.Contains(exec.Error, `Step "email"`) {
+		t.Fatalf("expected a failure naming the refused email, got %q", exec.Error)
 	}
+	mustRetry(t, h, handle.ID)
+	h.Advance(time.Hour)
+	mustResult(t, handle, "done")
+}
+
+func TestPrimitiveRefusedAfterItsTurnHasEndedIsOnlyLogged(t *testing.T) {
+	h := durabletest.New(t)
+	var logs bytes.Buffer
+	eng := engine.NewEmbedded(h.Store, engine.Config{Clock: h.Clock, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	turns := 0
+	release, refused := make(chan struct{}), make(chan struct{})
+	wf := lateEmail(refused, release, &turns, func() {})
+	sdk.Register(eng, wf)
+	durabletest.Register(h, wf)
+	handle := durabletest.Start(h, wf, struct{}{})
+	if n, err := eng.ProcessOnce(context.Background(), 1); n != 1 || err != nil {
+		t.Fatalf("ProcessOnce: n=%d err=%v", n, err)
+	}
+	close(release)
+	<-refused
+	if !strings.Contains(logs.String(), "refused a workflow primitive") || !strings.Contains(logs.String(), "email") || !strings.Contains(logs.String(), handle.ID) {
+		t.Fatalf("expected the refused call in the log, got %s", logs.String())
+	}
+	if signals, err := h.Store.ListUnconsumedSignals(context.Background(), handle.ID, ""); err != nil || len(signals) != 0 {
+		t.Fatalf("the refused call left %+v err=%v", signals, err)
+	}
+	h.Advance(time.Hour)
+	mustResult(t, handle, "done")
+}
+
+func TestNoSignalFromAClientCanFailAnExecution(t *testing.T) {
+	h := durabletest.New(t)
+	wf := sdk.NewWorkflow("order", func(ctx *sdk.Context, _ struct{}) (string, error) {
+		sdk.Sleep(ctx, time.Minute)
+		return "done", nil
+	})
+	durabletest.Register(h, wf)
+	handle := durabletest.Start(h, wf, struct{}{})
+	h.Drain()
+	durabletest.Signal(h, handle.ID, "s1", "camille.refused-primitive", "x")
+	h.Advance(time.Hour)
+	mustResult(t, handle, "done")
 }

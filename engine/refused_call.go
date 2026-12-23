@@ -1,8 +1,6 @@
 package engine
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -10,8 +8,6 @@ import (
 )
 
 const (
-	refusedCallSignal = "camille.refused-primitive"
-
 	detailStrayPrimitive  = "%s was called outside the goroutine that runs the workflow function"
 	detailNestedPrimitive = "%s was called inside a step or another primitive"
 )
@@ -24,16 +20,12 @@ func (c *refusedCall) Error() string {
 	return "camille: refused a workflow primitive, so it did nothing: " + c.detail
 }
 
-func (g *primitiveGuard) refuse(call *refusedCall) (mustReport bool) {
+func (g *primitiveGuard) refuse(call *refusedCall) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.ended {
-		return g.notRepeated
-	}
-	if g.refused == nil {
+	if !g.ended && g.refused == nil {
 		g.refused = call
 	}
-	return false
 }
 
 func (g *primitiveGuard) refusedCall() *refusedCall {
@@ -51,20 +43,16 @@ func (g *primitiveGuard) takeRefusedCall() *refusedCall {
 }
 
 func (g *primitiveGuard) end() {
-	_, parked := g.outcome.(suspendWait)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.ended = true
-	g.notRepeated = g.ranStep || parked
 }
 
 func (g *primitiveGuard) callNotRepeatedByTheNextTurn() *refusedCall {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	if !g.notRepeated {
+	if _, parked := g.outcome.(suspendWait); !parked && !g.ranStep {
 		return nil
 	}
-	return g.refused
+	return g.refusedCall()
 }
 
 func (w *WorkflowContext) recordRefusedCall(stepKey string, attempt int, atMostOnce bool, call *refusedCall) error {
@@ -110,33 +98,4 @@ func (e ending) afterRefusedCall(call *refusedCall) ending {
 	commit.WaitingSignal = ""
 	commit.Output = nil
 	return ending{commit: &commit, err: failure}
-}
-
-func (t *turn) reportRefusedCall(call *refusedCall) {
-	err := t.worker.storage.proto.DeliverSignal(context.WithoutCancel(t.ctx), t.exec.ID, storage.Signal{
-		ID:      fmt.Sprintf("%s-%d", refusedCallSignal, t.exec.LeaseToken),
-		Name:    refusedCallSignal,
-		Payload: []byte(recordableText(call.detail)),
-	})
-	if err != nil && !errors.Is(err, storage.ErrExecutionFinished) && !errors.Is(err, storage.ErrNotFound) {
-		t.logger.Error("camille: could not record a refused workflow primitive, the execution may complete without it", "error", err, "refused", call.detail)
-	}
-}
-
-func (t *turn) endingForReportedCall(journalLength int) (ending, bool) {
-	if t.exec.LeaseToken == 1 {
-		return ending{}, false
-	}
-	reported, err := untilAnswered(t.worker.checkpointer.ctx, t.worker.storage, t.logger, "ListUnconsumedSignals", func(ctx context.Context) ([]storage.Signal, error) {
-		return t.worker.storage.proto.ListUnconsumedSignals(ctx, t.exec.ID, refusedCallSignal)
-	})
-	if err != nil {
-		return endingFor(err), true
-	}
-	if len(reported) == 0 {
-		return ending{}, false
-	}
-	failed := failedEnding(&refusedCall{detail: string(reported[0].Payload)})
-	failed.commit.ConsumeSignal = &storage.SignalConsumption{ID: reported[0].ID, Seq: int64(journalLength) + 1}
-	return failed, true
 }
