@@ -1,8 +1,6 @@
 package engine
 
 import (
-	"context"
-	"fmt"
 	"log/slog"
 	"maps"
 	"slices"
@@ -135,17 +133,4 @@ func (e *Engine) registeredNames() []string {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return slices.Sorted(maps.Keys(e.workflows))
-}
-
-func (e *Engine) recoverAndClaim(ctx context.Context, limit int) ([]storage.ClaimedExecution, error) {
-	for {
-		recovered, err := e.proto.RecoverExpired(ctx, e.cfg.Queue, recoverBatchSize)
-		if err != nil {
-			return nil, fmt.Errorf("camille: recover expired leases: %w", err)
-		}
-		if recovered < recoverBatchSize {
-			break
-		}
-	}
-	return e.proto.ClaimExecutions(ctx, e.cfg.WorkerID, e.cfg.Queue, e.registeredNames(), e.cfg.LeaseTTL, limit)
 }

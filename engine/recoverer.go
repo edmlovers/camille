@@ -10,7 +10,6 @@ const recoverBatchSize = 100
 
 type recoverer struct {
 	storage *workerStorage
-	queue   string
 	logger  *slog.Logger
 	wake    func()
 }
@@ -42,7 +41,7 @@ func (r *recoverer) advance(ctx context.Context) (time.Duration, error) {
 		}
 		return min(interval, r.storage.health.untilSettled()), nil
 	}
-	recovered, err := r.recoverBatch(ctx)
+	recovered, err := r.storage.recoverExpired(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -53,10 +52,4 @@ func (r *recoverer) advance(ctx context.Context) (time.Duration, error) {
 		return 0, nil
 	}
 	return interval, nil
-}
-
-func (r *recoverer) recoverBatch(ctx context.Context) (int, error) {
-	return callStorage(ctx, r.storage, r.storage.timing.renewTimeout, func(ctx context.Context) (int, error) {
-		return r.storage.proto.RecoverExpired(ctx, r.queue, recoverBatchSize)
-	})
 }

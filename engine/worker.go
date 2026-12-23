@@ -2,7 +2,7 @@ package engine
 
 import (
 	"context"
-	"crypto/rand"
+	"fmt"
 	"sync"
 	"time"
 
@@ -33,7 +33,7 @@ func (e *Engine) newWorker(accepting context.Context) *worker {
 	working, interrupt := context.WithCancelCause(detached)
 	storing, abandon := context.WithCancelCause(detached)
 	beating, stopBeats := context.WithCancel(detached)
-	store := newWorkerStorage(e.proto, e.cfg.LeaseTTL)
+	store := newWorkerStorage(e.proto, e.cfg)
 	w := &worker{
 		cfg:          e.cfg,
 		lookup:       e.lookup,
@@ -80,9 +80,6 @@ func (e *Engine) Run(ctx context.Context) error {
 	held := &heldLeases{tokens: make(map[string]int64)}
 	poller := &poller{
 		storage:      w.storage,
-		leaseOwner:   e.cfg.WorkerID + "-" + rand.Text(),
-		queue:        e.cfg.Queue,
-		leaseTTL:     e.cfg.LeaseTTL,
 		pollInterval: e.cfg.PollInterval,
 		workflows:    e.registeredNames,
 		logger:       e.cfg.Logger,
@@ -91,7 +88,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		held:         held,
 		claimed:      claimed,
 	}
-	recoverer := &recoverer{storage: w.storage, queue: e.cfg.Queue, logger: e.cfg.Logger, wake: e.Notify}
+	recoverer := &recoverer{storage: w.storage, logger: e.cfg.Logger, wake: e.Notify}
 	runner := &runner{worker: w, slots: slots, held: held, claimed: claimed}
 
 	var components sync.WaitGroup
@@ -109,21 +106,40 @@ func (e *Engine) Run(ctx context.Context) error {
 	return nil
 }
 
+func (w *worker) recoverAndClaim(ctx context.Context, workflows []string, limit int) ([]storage.Execution, error) {
+	for {
+		recovered, err := w.storage.recoverExpired(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("camille: recover expired leases: %w", err)
+		}
+		if recovered < recoverBatchSize {
+			break
+		}
+	}
+	claimed, err := w.storage.claim(ctx, workflows, limit)
+	if err != nil {
+		return nil, fmt.Errorf("camille: claim executions: %w", err)
+	}
+	return claimed, nil
+}
+
 func (e *Engine) ProcessOnce(ctx context.Context, limit int) (int, error) {
 	if limit <= 0 {
 		limit = e.cfg.MaxConcurrency
 	}
-	claimed, err := e.recoverAndClaim(ctx, limit)
+	w := e.newWorker(ctx)
+	settled := make(chan struct{})
+	claimed, err := w.recoverAndClaim(ctx, e.registeredNames(), limit)
 	if err != nil || len(claimed) == 0 {
+		close(settled)
+		w.stop(settled, 0)
 		return 0, err
 	}
 
-	w := e.newWorker(ctx)
 	turns := make([]*turn, len(claimed))
-	for i, claim := range claimed {
-		turns[i] = w.beginTurn(claim.Execution)
+	for i, exec := range claimed {
+		turns[i] = w.beginTurn(exec)
 	}
-	settled := make(chan struct{})
 	go func() {
 		defer close(settled)
 		for _, t := range turns {

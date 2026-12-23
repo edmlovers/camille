@@ -239,3 +239,48 @@ func TestRecordedStepErrorIsNotAnInfrastructureError(t *testing.T) {
 		t.Fatalf("expected the step's own error to fail the execution, got %s err=%v", exec.Status, err)
 	}
 }
+
+func TestProcessOnceBoundsItsDiscoveryCalls(t *testing.T) {
+	for _, method := range []storagetest.Method{storagetest.MethodRecoverExpired, storagetest.MethodClaimExecutions} {
+		t.Run(string(method), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				faults := storagetest.NewFaultyStore(memory.New(storage.RealClock{}))
+				eng := engine.NewEmbedded(faults, quietConfig(storage.RealClock{}))
+				wf := sdk.NewWorkflow("stuck", func(*sdk.Context, struct{}) (string, error) { return "done", nil })
+				sdk.Register(eng, wf)
+				handle := mustStart(t, eng, wf, "stuck-1")
+				stuck := faults.Hold(storagetest.Target{Method: method})
+				ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+				defer cancel()
+				if n, err := eng.ProcessOnce(ctx, 1); n != 0 || !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+					t.Fatalf("expected the call to time out by itself, got n=%d err=%v", n, err)
+				}
+				stuck.Release()
+				if n, err := eng.ProcessOnce(ctx, 1); n != 1 || err != nil {
+					t.Fatalf("ProcessOnce after the store answered: n=%d err=%v", n, err)
+				}
+				if exec := mustGet(t, handle); exec.Status != storage.StatusCompleted {
+					t.Fatalf("expected completed, got %s", exec.Status)
+				}
+			})
+		})
+	}
+}
+
+func TestEveryProcessOnceClaimsUnderItsOwnLeaseOwner(t *testing.T) {
+	h := durabletest.New(t)
+	var owners []string
+	wf := sdk.NewWorkflow("owned", func(ctx *sdk.Context, _ struct{}) (string, error) {
+		exec, err := h.Client.GetExecution(context.Background(), ctx.ExecutionID())
+		owners = append(owners, exec.LeaseOwner)
+		return "done", err
+	})
+	durabletest.Register(h, wf)
+	for range 2 {
+		durabletest.Start(h, wf, struct{}{})
+		h.Drain()
+	}
+	if len(owners) != 2 || owners[0] == owners[1] || !strings.HasPrefix(owners[0], "test-worker-") {
+		t.Fatalf("expected two distinct owners derived from the worker ID, got %q", owners)
+	}
+}

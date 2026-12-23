@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"log/slog"
 	"sync"
@@ -46,16 +47,22 @@ func (h *storageHealth) untilSettled() time.Duration {
 }
 
 type workerStorage struct {
-	proto  protocol.EngineProtocol
-	health *storageHealth
-	timing storageTiming
+	proto      protocol.EngineProtocol
+	leaseOwner string
+	queue      string
+	leaseTTL   time.Duration
+	health     *storageHealth
+	timing     storageTiming
 }
 
-func newWorkerStorage(proto protocol.EngineProtocol, leaseTTL time.Duration) *workerStorage {
+func newWorkerStorage(proto protocol.EngineProtocol, cfg Config) *workerStorage {
 	return &workerStorage{
-		proto:  proto,
-		health: &storageHealth{gapLimit: leaseTTL / 3, settleTime: leaseTTL},
-		timing: newStorageTiming(leaseTTL),
+		proto:      proto,
+		leaseOwner: cfg.WorkerID + "-" + rand.Text(),
+		queue:      cfg.Queue,
+		leaseTTL:   cfg.LeaseTTL,
+		health:     &storageHealth{gapLimit: cfg.LeaseTTL / 3, settleTime: cfg.LeaseTTL},
+		timing:     newStorageTiming(cfg.LeaseTTL),
 	}
 }
 
@@ -85,6 +92,26 @@ func untilAnswered[T any](ctx context.Context, s *workerStorage, logger *slog.Lo
 			return none, err
 		}
 	}
+}
+
+func (s *workerStorage) recoverExpired(ctx context.Context) (int, error) {
+	return callStorage(ctx, s, s.timing.callTimeout, func(ctx context.Context) (int, error) {
+		return s.proto.RecoverExpired(ctx, s.queue, recoverBatchSize)
+	})
+}
+
+func (s *workerStorage) claim(ctx context.Context, workflows []string, limit int) ([]storage.Execution, error) {
+	if len(workflows) == 0 {
+		return nil, nil
+	}
+	claimed, err := callStorage(ctx, s, max(s.leaseTTL, minStorageCallTimeout), func(ctx context.Context) ([]storage.ClaimedExecution, error) {
+		return s.proto.ClaimExecutions(ctx, s.leaseOwner, s.queue, workflows, s.leaseTTL, limit)
+	})
+	executions := make([]storage.Execution, len(claimed))
+	for i, claim := range claimed {
+		executions[i] = claim.Execution
+	}
+	return executions, err
 }
 
 func (s *workerStorage) probe(ctx context.Context) error {

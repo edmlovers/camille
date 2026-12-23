@@ -37,9 +37,6 @@ func (h *heldLeases) contains(exec storage.Execution) bool {
 
 type poller struct {
 	storage      *workerStorage
-	leaseOwner   string
-	queue        string
-	leaseTTL     time.Duration
 	pollInterval time.Duration
 	workflows    func() []string
 	logger       *slog.Logger
@@ -111,18 +108,8 @@ func (p *poller) acquire(ctx context.Context, limit int) ([]storage.Execution, e
 }
 
 func (p *poller) claim(ctx context.Context, limit int) ([]storage.Execution, error) {
-	workflows := p.workflows()
-	if len(workflows) == 0 {
-		return nil, nil
-	}
-	claimed, err := callStorage(ctx, p.storage, max(p.leaseTTL, minStorageCallTimeout), func(ctx context.Context) ([]storage.ClaimedExecution, error) {
-		return p.storage.proto.ClaimExecutions(ctx, p.leaseOwner, p.queue, workflows, p.leaseTTL, limit)
-	})
+	executions, err := p.storage.claim(ctx, p.workflows(), limit)
 	p.claimOutcomeUnknown = storage.IsTransient(err)
-	executions := make([]storage.Execution, len(claimed))
-	for i, claim := range claimed {
-		executions[i] = claim.Execution
-	}
 	return executions, err
 }
 
@@ -131,14 +118,14 @@ func (p *poller) unansweredClaims(ctx context.Context, limit int) ([]storage.Exe
 		return nil, context.Cause(ctx)
 	}
 	running, err := callStorage(ctx, p.storage, p.storage.timing.callTimeout, func(ctx context.Context) ([]storage.Execution, error) {
-		return p.storage.proto.ListExecutions(ctx, storage.ListExecutionsFilter{Queue: p.queue, Status: storage.StatusRunning})
+		return p.storage.proto.ListExecutions(ctx, storage.ListExecutionsFilter{Queue: p.storage.queue, Status: storage.StatusRunning})
 	})
 	if err != nil {
 		return nil, err
 	}
 	var unanswered []storage.Execution
 	for _, candidate := range running {
-		if candidate.LeaseOwner != p.leaseOwner || p.held.contains(candidate) {
+		if candidate.LeaseOwner != p.storage.leaseOwner || p.held.contains(candidate) {
 			continue
 		}
 		if len(unanswered) == limit {
