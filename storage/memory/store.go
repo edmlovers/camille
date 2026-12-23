@@ -497,8 +497,11 @@ func (s *Store) CancelExecution(ctx context.Context, execID string) error {
 	return nil
 }
 
-func (s *Store) RetryExecution(ctx context.Context, execID string) error {
+func (s *Store) RetryExecution(ctx context.Context, execID string, retry storage.RetryRequest) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := retry.Validate(); err != nil {
 		return err
 	}
 
@@ -509,17 +512,13 @@ func (s *Store) RetryExecution(ctx context.Context, execID string) error {
 	if !ok {
 		return storage.ErrNotFound
 	}
-	if exec.Status != storage.StatusFailed && exec.Status != storage.StatusCanceled {
-		return fmt.Errorf("%w: can only retry failed or canceled executions (current status: %s)", storage.ErrInvalidTransition, exec.Status)
-	}
 
 	now := s.clock.Now()
-	s.journals[execID] = append(s.journals[execID], storage.JournalEvent{
-		ExecutionID: execID,
-		Seq:         int64(len(s.journals[execID])) + 1,
-		Type:        storage.EventRetryMarker,
-		CreatedAt:   now,
-	})
+	marker, alreadyApplied, err := retry.Resolve(execID, exec.Status, s.journals[execID], now)
+	if err != nil || alreadyApplied {
+		return err
+	}
+	s.journals[execID] = append(s.journals[execID], marker)
 	exec.Status = storage.StatusPending
 	exec.Error = ""
 	exec.CancelRequested = false

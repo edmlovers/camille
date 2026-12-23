@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -81,27 +82,27 @@ func TestOversizedAtMostOnceResultIsAKnownFailure(t *testing.T) {
 				if n, err := eng.ProcessOnce(ctx, 1); n != 1 || err != nil {
 					t.Fatalf("ProcessOnce: n=%d err=%v", n, err)
 				}
-				expectJournalTypes(t, h, handle.ID, storage.EventStepStarted, storage.EventStepFailed)
+				expectJournalTypes(t, h, handle.ID, storage.EventStepStarted, storage.EventStepResultTooLarge)
 				live := mustGet(t, handle)
 				if live.Status != tc.status {
 					t.Fatalf("expected %s, got %s (%s)", tc.status, live.Status, live.Error)
 				}
 				if live.Status.IsTerminal() {
-					if err := h.Client.Retry(context.Background(), handle.ID); err != nil {
-						t.Fatal(err)
-					}
+					expectLostResult(t, h, handle.ID)
 				}
 				h.Clock.Advance(time.Hour)
 				processAll(t, eng)
 
-				failed := mustGet(t, handle)
-				expectFailure(t, failed, `step "charge"`, "11", "10")
-				if live.Status == storage.StatusFailed && live.Error != failed.Error {
-					t.Fatalf("replay changed the failure from %q to %q", live.Error, failed.Error)
+				settled := mustGet(t, handle)
+				if live.Status.IsTerminal() && !reflect.DeepEqual(settled, live) {
+					t.Fatalf("the rejected retry changed the execution from %+v to %+v", live, settled)
 				}
 				var tooLarge *sdk.PayloadTooLargeError
 				res := mustReplay(t, h, wf, handle.ID)
-				if !res.Completed || !errors.As(res.WorkflowErr, &tooLarge) || res.WorkflowErr.Error() != failed.Error || errors.Is(res.WorkflowErr, sdk.ErrOutcomeUnknown) {
+				if settled.Status == storage.StatusFailed {
+					expectFailure(t, settled, `step "charge"`, "11", "10", res.WorkflowErr.Error())
+				}
+				if !res.Completed || !errors.As(res.WorkflowErr, &tooLarge) || errors.Is(res.WorkflowErr, sdk.ErrOutcomeUnknown) {
 					t.Fatalf("expected JSON replay of the oversized failure, got %+v", res)
 				}
 				if calls != 1 {
@@ -109,6 +110,41 @@ func TestOversizedAtMostOnceResultIsAKnownFailure(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func expectLostResult(t *testing.T, h *durabletest.Harness, id string) {
+	t.Helper()
+	var unconfirmed *sdk.RepeatNotConfirmedError
+	if err := h.Client.Retry(context.Background(), id); !errors.As(err, &unconfirmed) || !unconfirmed.ResultLost || unconfirmed.StartSeq != 1 {
+		t.Fatalf("expected a plain retry to be rejected because the step succeeded, got %v", err)
+	}
+}
+
+func TestOversizedAtMostOnceResultIsRepeatedOnlyWithConfirmation(t *testing.T) {
+	h := durabletest.New(t)
+	eng := limitedEngine(h, engine.Limits{MaxPayloadBytes: 20})
+	calls := 0
+	wf := handlesUnknown(&calls, func(context.Context) (string, error) {
+		if calls == 1 {
+			return jsonOfSize(21), nil
+		}
+		return "small", nil
+	})
+	sdk.Register(eng, wf)
+	handle := mustStart(t, eng, wf, "pay-1")
+	processAll(t, eng)
+	expectLostResult(t, h, handle.ID)
+	if err := h.Client.Retry(context.Background(), handle.ID, sdk.WithConfirmedRepeat(1)); err != nil {
+		t.Fatal(err)
+	}
+	processAll(t, eng)
+	if exec := mustGet(t, handle); exec.Status != storage.StatusCompleted || calls != 2 {
+		t.Fatalf("expected the confirmed repeat to complete, got %s (%s) after %d calls", exec.Status, exec.Error, calls)
+	}
+	expectJournalTypes(t, h, handle.ID, storage.EventStepStarted, storage.EventStepResultTooLarge, storage.EventRetryMarker, storage.EventStepStarted, storage.EventStepCompleted)
+	if res := mustReplay(t, h, wf, handle.ID); !res.Completed || res.WorkflowErr != nil {
+		t.Fatalf("expected JSON replay to complete, got %+v", res)
 	}
 }
 
@@ -151,32 +187,58 @@ func TestResumedAtMostOnceStepHasRoomForItsOutcome(t *testing.T) {
 	expectJournalTypes(t, h, handle.ID, storage.EventStepStarted, storage.EventStepOutcomeUnknown)
 }
 
-func TestUnknownOutcomeWithoutJournalRoomFailsWithoutRunningTheStep(t *testing.T) {
+func TestConfirmedRepeatWaitsForJournalRoom(t *testing.T) {
 	h := durabletest.New(t)
-	limited := limitedEngine(h, engine.Limits{MaxJournalEvents: 2})
+	limited := limitedEngine(h, engine.Limits{MaxJournalEvents: 3})
 	calls := 0
-	wf := handlesUnknown(&calls, crashInStep)
+	wf := handlesUnknown(&calls, func(ctx context.Context) (string, error) {
+		if calls == 1 {
+			return crashInStep(ctx)
+		}
+		return "paid", nil
+	})
 	sdk.Register(limited, wf)
 	handle := mustStart(t, limited, wf, "pay-1", sdk.WithMaxAttempts(1))
 	processAll(t, limited)
 	h.Clock.Advance(leaseTTL)
 	processAll(t, limited)
-	retry := func(eng *engine.Engine) {
+	retry := func(eng *engine.Engine, opts ...sdk.RetryOption) {
 		t.Helper()
-		if err := h.Client.Retry(context.Background(), handle.ID); err != nil {
+		if err := h.Client.Retry(context.Background(), handle.ID, opts...); err != nil {
 			t.Fatal(err)
 		}
 		processAll(t, eng)
 	}
-	retry(limited)
-	expectFailure(t, mustGet(t, handle), "limit of 2 events", `the unknown outcome of step "charge"`)
+	retry(limited, sdk.WithConfirmedRepeat(1))
 	expectJournalTypes(t, h, handle.ID, storage.EventStepStarted, storage.EventRetryMarker)
+	expectFailure(t, mustGet(t, handle), "limit of 3 events", "needs 2 more", `step "charge"`)
+	if calls != 1 {
+		t.Fatalf("the step ran %d times without room for its events", calls)
+	}
 
-	raised := limitedEngine(h, engine.Limits{MaxJournalEvents: 4})
+	raised := limitedEngine(h, engine.Limits{MaxJournalEvents: 5})
 	sdk.Register(raised, wf)
 	retry(raised)
-	if out, err := handle.Result(context.Background()); err != nil || out != "handled" || calls != 1 {
-		t.Fatalf("expected a higher limit to record the unknown outcome, got %q calls=%d err=%v", out, calls, err)
+	if out, err := handle.Result(context.Background()); err != nil || out != "swallowed" || calls != 2 {
+		t.Fatalf("expected the confirmation to hold until a higher limit has room for the repeat, got %q calls=%d err=%v", out, calls, err)
+	}
+}
+
+func TestUnknownOutcomeWithoutJournalRoomFailsWithoutRunningTheStep(t *testing.T) {
+	h := durabletest.New(t)
+	calls := 0
+	wf := handlesUnknown(&calls, crashInStep)
+	first, lowered := limitedEngine(h, engine.Limits{MaxJournalEvents: 2}), limitedEngine(h, engine.Limits{MaxJournalEvents: 1})
+	sdk.Register(first, wf)
+	sdk.Register(lowered, wf)
+	handle := mustStart(t, first, wf, "pay-1")
+	processAll(t, first)
+	h.Clock.Advance(leaseTTL)
+	processAll(t, lowered)
+	expectFailure(t, mustGet(t, handle), "limit of 1 events", `the unknown outcome of step "charge"`)
+	expectJournalTypes(t, h, handle.ID, storage.EventStepStarted)
+	if calls != 1 {
+		t.Fatalf("the step ran %d times", calls)
 	}
 }
 

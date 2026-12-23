@@ -3,6 +3,7 @@ package storagetest
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -53,7 +54,8 @@ func runLifecycleCases(t *testing.T, newStore Factory, baseTime time.Time) {
 			fail.Events = []storage.JournalEvent{{Seq: 2*round + 1, Type: storage.EventStepFailed, StepKey: "charge", Error: "boom"}}
 			mustCommit(t, store, fail)
 			clock.Advance(time.Second)
-			if err := store.RetryExecution(ctx, "exec"); err != nil {
+			retry := storage.RetryRequest{ID: fmt.Sprint("retry-", round)}
+			if err := store.RetryExecution(ctx, "exec", retry); err != nil {
 				t.Fatalf("RetryExecution: %v", err)
 			}
 			mustCommit(t, store, fail)
@@ -67,12 +69,12 @@ func runLifecycleCases(t *testing.T, newStore Factory, baseTime time.Time) {
 				t.Fatalf("expected %d journal events, got %d", 2*round+2, len(journal))
 			}
 			marker := journal[len(journal)-1]
-			if marker.Type != storage.EventRetryMarker || marker.Seq != 2*round+2 || marker.ExecutionID != "exec" || !marker.CreatedAt.Equal(clock.Now()) {
+			if marker.Type != storage.EventRetryMarker || marker.Seq != 2*round+2 || marker.StepKey != retry.ID || marker.ExecutionID != "exec" || !marker.CreatedAt.Equal(clock.Now()) {
 				t.Fatalf("unexpected retry marker: %+v", marker)
 			}
 		}
 
-		if err := store.RetryExecution(ctx, "exec"); !errors.Is(err, storage.ErrInvalidTransition) {
+		if err := store.RetryExecution(ctx, "exec", storage.RetryRequest{ID: "another"}); !errors.Is(err, storage.ErrInvalidTransition) {
 			t.Fatalf("expected ErrInvalidTransition when retrying a pending execution, got %v", err)
 		}
 		if journal := loadJournal(t, store, "exec"); len(journal) != 4 {

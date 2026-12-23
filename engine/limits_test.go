@@ -102,8 +102,18 @@ func TestStepResultLimit(t *testing.T) {
 			if retried := mustGet(t, handle); retried.Status != storage.StatusFailed || retried.Error != failed.Error {
 				t.Fatalf("expected the same failure after a retry, got %s: %s", retried.Status, retried.Error)
 			}
-			if calls != 1 || swallowed {
-				t.Fatalf("expected one run whose failure the workflow cannot swallow, got calls=%d swallowed=%v", calls, swallowed)
+			if calls != 2 || swallowed {
+				t.Fatalf("expected one run per retry whose failure the workflow cannot swallow, got calls=%d swallowed=%v", calls, swallowed)
+			}
+
+			raised := limitedEngine(h, engine.Limits{MaxPayloadBytes: limit + 1})
+			sdk.Register(raised, wf)
+			if err := h.Client.Retry(context.Background(), handle.ID); err != nil {
+				t.Fatal(err)
+			}
+			processAll(t, raised)
+			if exec := mustGet(t, handle); exec.Status != storage.StatusCompleted || calls != 3 {
+				t.Fatalf("expected a retry under a higher limit to complete, got %s calls=%d", exec.Status, calls)
 			}
 		})
 	}

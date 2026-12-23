@@ -421,7 +421,7 @@ func Run(t *testing.T, newStore Factory) {
 			t.Fatalf("CommitTurn canceled: %v", err)
 		}
 
-		if err := store.RetryExecution(ctx, "exec-cancel"); err != nil {
+		if err := store.RetryExecution(ctx, "exec-cancel", storage.RetryRequest{ID: "retry"}); err != nil {
 			t.Fatalf("RetryExecution: %v", err)
 		}
 		got, _ := store.GetExecution(ctx, "exec-cancel")
@@ -484,6 +484,7 @@ func Run(t *testing.T, newStore Factory) {
 	runCommitCases(t, newStore, baseTime)
 	runIdentityCases(t, newStore, baseTime)
 	runLifecycleCases(t, newStore, baseTime)
+	runRetryCases(t, newStore, baseTime)
 	runSignalCases(t, newStore, baseTime)
 	runLeaseCases(t, newStore, baseTime)
 }

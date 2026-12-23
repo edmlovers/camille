@@ -440,9 +440,9 @@ func (s *FaultyStore) CancelExecution(ctx context.Context, execID string) error 
 	})
 }
 
-func (s *FaultyStore) RetryExecution(ctx context.Context, execID string) error {
+func (s *FaultyStore) RetryExecution(ctx context.Context, execID string, retry storage.RetryRequest) error {
 	return invokeWithoutResult(ctx, s, storeCall{MethodRetryExecution, execID}, func() error {
-		return s.inner.RetryExecution(ctx, execID)
+		return s.inner.RetryExecution(ctx, execID, retry)
 	})
 }
 

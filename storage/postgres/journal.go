@@ -29,6 +29,20 @@ func lastJournalSeq(ctx context.Context, tx pgx.Tx, execID string) (int64, error
 	return seq, err
 }
 
+func journalOutline(ctx context.Context, tx pgx.Tx, execID string) ([]storage.JournalEvent, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT seq, type, step_key, attempt, CASE WHEN type = $2 THEN payload END
+		FROM camille_journal_events WHERE execution_id = $1 ORDER BY seq`, execID, storage.EventRetryMarker)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (storage.JournalEvent, error) {
+		var ev storage.JournalEvent
+		err := row.Scan(&ev.Seq, &ev.Type, &ev.StepKey, &ev.Attempt, &ev.Payload)
+		return ev, err
+	})
+}
+
 func insertJournalEvent(ctx context.Context, tx pgx.Tx, ev storage.JournalEvent) error {
 	_, err := tx.Exec(ctx, `
 		INSERT INTO camille_journal_events (`+journalColumns+`)

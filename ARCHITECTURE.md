@@ -23,8 +23,8 @@ Defaults are configurable starting points, not measured values: set `engine.Conf
 
 Reaching a limit exactly is allowed; only going over it has consequences:
 
-- **Payload** (256 KB = 262,144 bytes) is measured after encoding, before anything is sent to the store. `Start` and `Signal` return `*PayloadTooLargeError`. An oversized step result, at-most-once or not, is recorded as a failed step without its data, so the step never runs again, even after a manual retry, and the workflow code cannot catch the failure. An oversized output is not recorded, so a retry under a higher limit can complete. Data already accepted by the store is never checked again, so lowering the limit does not break existing executions.
-- **Journal**: a primitive starts only if all the events it can need fit (two for `Sleep` and `WaitForEvent`, one for each step attempt and `Version`, but two for each attempt of an at-most-once step: its start and its outcome); otherwise the execution fails before the step runs. The failure is stored on the execution and needs no journal event, so retrying under a higher limit continues where it stopped. Each manual retry adds one marker event, even to a full journal. If markers or a lowered limit leave no room for the unknown outcome of a started at-most-once step, the execution fails with the limit error and the step still never runs again; a retry under a higher limit records the outcome. Warnings start at `WarnJournalEvents` (by default half the limit) and repeat at every fifth of the remaining distance.
+- **Payload** (256 KB = 262,144 bytes) is measured after encoding, before anything is sent to the store. `Start` and `Signal` return `*PayloadTooLargeError`. An oversized step result is recorded as `step_result_too_large` without its data. It fails the execution, and the workflow code cannot catch the failure. A manual retry runs an ordinary step again, so it can complete under a higher limit; an at-most-once step already had its side effect, so repeating it needs an explicit confirmation (ADR-0007). An oversized output is not recorded, so a retry under a higher limit can complete. Data already accepted by the store is never checked again, so lowering the limit does not break existing executions.
+- **Journal**: a primitive starts only if all the events it can need fit (two for `Sleep` and `WaitForEvent`, one for each step attempt and `Version`, but two for each attempt of an at-most-once step: its start and its outcome); otherwise the execution fails before the step runs. The failure is stored on the execution and needs no journal event, so retrying under a higher limit continues where it stopped. Each manual retry adds one marker event, even to a full journal, and a step that it re-runs needs room like any other. If a lowered limit leaves no room for the unknown outcome of a started at-most-once step, the execution fails with the limit error and the step does not run again without confirmation. Warnings start at `WarnJournalEvents` (by default half the limit) and repeat at every fifth of the remaining distance.
 - **Duration** is measured from `CreatedAt` when a worker makes progress on the execution, and logged about once per elapsed `WarnDuration`.
 
 Error text is not a payload: beyond 16 KB it is cut at a character boundary and marked `[truncated from N bytes]`.
@@ -100,10 +100,34 @@ A lost lease or a cancellation cancels the active step's context, but never a pe
 1. A worker claims a ready execution (`ClaimExecutions`) and receives an incremented `LeaseToken` (fencing token).
 2. The worker loads the append-only `JournalEvent` list and replays the workflow function:
    - Completed `Step` / `Sleep` / `WaitForEvent` entries return cached results from the journal.
+   - A failed step whose failure is directly followed by a retry marker runs again, starting from attempt 1 of its retry policy. See "Manual Retry" below.
    - If the code diverges from the journal, the runner logs a `DeterminismError` with a human-readable diff (`expected` vs `actual` at `seq`) and releases the execution with backoff (`MismatchBackoff`, by default 30 s doubling up to 10 min, 7.5 min in total for 5 attempts). It fails only after `MaxAttempts` without progress (ADR-0008). Returning before a recorded event is reached is also a mismatch.
 3. When the workflow reaches a new `Step`, the step executes in-turn while the Heartbeater renews the lease via `RenewLease` (at `leaseTTL / 3`).
 4. At each checkpoint (at-most-once step started, step completed/failed/outcome unknown, sleep scheduled, waiting for signal, or workflow completed/failed), the Checkpointer commits atomically via `CommitTurn` with `(ExecutionID, LeaseToken, ExpectedVersion, CommitID)`. The Runner continues only after the store acknowledges it (ADR-0005). Error text is turned into valid UTF-8 without NUL bytes before it is recorded, and the workflow sees that same text live and on replay.
 5. The turn ends when the execution parks, reaches a terminal state, or loses its lease. While parked on `Sleep` or `WaitForEvent` it holds no worker, and any instance may pick it up again.
+
+### Manual Retry
+
+`RetryExecution` returns a `failed` or `canceled` execution to `pending` and appends a retry marker (`execution_retried`) to the journal. The marker's position decides what it does, so live execution and JSON replay always agree:
+
+| Last event before the marker | After the retry |
+|---|---|
+| Step failed | The step runs again with its full retry policy, even if the workflow had handled the failure, because nothing recorded depends on it. |
+| Result of an ordinary step was too large | The step runs again. |
+| At-most-once step with an unknown outcome, or a start without an outcome | Rejected with `*RepeatNotConfirmedError` unless the retry confirms that start; then the step runs again with its full retry policy. |
+| Result of an at-most-once step was too large | The same: the side effect did happen, so repeating it needs confirmation. |
+| Step waiting for its next attempt | The policy continues where it stopped, without waiting for the backoff. |
+| Anything else, or an empty journal | Nothing is re-run: recorded events, including earlier failures and unknown outcomes, are replayed, and the workflow continues from the end of the journal. This covers workflow errors, panics, limits, poison pills, mismatches, and cancellation. |
+
+Several markers in a row act as one. A confirmation names the start's journal sequence (`StartSeq` in the error), so it can never apply to a later start, and it still holds if the execution is canceled or fails before the step runs again:
+
+```go
+err := client.Retry(ctx, execID, sdk.WithRetryID("incident-42"))
+var unconfirmed *sdk.RepeatNotConfirmedError
+if errors.As(err, &unconfirmed) {
+	err = client.Retry(ctx, execID, sdk.WithRetryID("incident-42"), sdk.WithConfirmedRepeat(unconfirmed.StartSeq))
+}
+```
 
 ### Execution State Machine
 - `pending`: Ready to run immediately (or at `wakeup_at` for retry backoff).
@@ -129,7 +153,7 @@ Core methods:
 - `DeliverSignal(ctx, execID, signal) error`
 - `ListUnconsumedSignals(ctx, execID, name) ([]Signal, error)`
 - `CancelExecution(ctx, execID) error`
-- `RetryExecution(ctx, execID) error`: appends a retry marker to the journal
+- `RetryExecution(ctx, execID, retry RetryRequest) error`: appends a retry marker to the journal; idempotent per `RetryRequest.ID`
 - `GetExecution(ctx, execID) (Execution, error)`
 - `LoadJournal(ctx, execID) ([]JournalEvent, error)`
 - `ListExecutions(ctx, filter) ([]Execution, error)`
@@ -140,6 +164,7 @@ Contract rules every backend must follow:
 - **Identity**: a caller supplies either an execution ID or an idempotency key, never both. Backends call `Execution.WithResolvedIdentity`, which rejects invalid combinations and derives the ID as a SHA-256 over the length-prefixed queue followed by the key.
 - **Commit validation**: backends call `CommitTurnRequest.Validate` first. A `CommitID` is required, `KeepLease` is set exactly when the new status is `running`, and `CountAttempt` is allowed only on a release to `pending` without journal events.
 - **Commit resend**: only the last applied `CommitID` is recognized, before any lease or version check. Resending a commit that kept the lease returns `ErrStaleLease` unless the execution is still `running` under the same `LeaseToken`. Resending one that released the lease succeeds.
+- **Retry**: backends call `RetryRequest.Validate`, then `RetryRequest.Resolve` with the status and journal, and write the marker it returns together with the new status. The read, the check, and the write must be atomic with respect to other changes of that execution. `Resolve` needs only `Seq`, `Type`, `StepKey`, and `Attempt` of each event, plus the payload of retry markers. A retry ID already in the journal succeeds without changing anything, whatever the status, unless it was applied with a different confirmation.
 - **Attempt**: a commit with journal events resets it to 0. `RecoverExpired` and a release with `CountAttempt` increment it and fail the execution at `MaxAttempts`. A requested cancellation takes precedence.
 - **Version**: `RenewLease`, and `CancelExecution` on a running execution, never change it. An expired lease that nobody has recovered can still be renewed and committed.
 - **Errors**: `ErrPermanent` (which `ErrInvalidTransition` wraps) means the same request can never be accepted; backends wrap it for their own limits. `ErrStaleLease`, `ErrExecutionCanceled`, `ErrExecutionFinished`, and `ErrNotFound` are definite answers. Any other error may pass and is worth retrying (`storage.IsTransient`). A worker that gets `ErrNotFound` for an execution it holds treats it as deleted: it stops and records nothing, as with a lost lease.
@@ -160,12 +185,12 @@ Contract rules every backend must follow:
 | **Storage node lost** | The backend fails over without losing acknowledged commits; PostgreSQL requires synchronous replication. |
 | **Crash with step outcome unknown** | The step re-runs, unless it is at-most-once. In that case the next worker records the outcome as unknown and the step returns an `OutcomeUnknownError` (ADR-0007). |
 | **Lease lost between an at-most-once start and the step** | The stalled worker can still run the step after another worker has recorded its outcome as unknown. The step runs once at most, but the workflow may already have acted on the unknown outcome (ADR-0007). |
-| **Start or signal during an outage** | Up to 6 tries within 10 s, or until the caller's context ends, then an error to the caller, who can resend safely with the same idempotency key, execution ID, or signal ID. A generated ID is fixed before the first try. |
+| **Start, signal, or retry during an outage** | Up to 6 tries within 10 s, or until the caller's context ends, then an error to the caller, who can resend safely with the same idempotency key, execution ID, signal ID, or retry ID. A generated ID is fixed before the first try, but the caller does not learn it, so a caller that wants to resend must supply its own. |
 | **Signal to a finished execution** | `ErrExecutionFinished`, unless that signal ID was already accepted. |
 | **Lost signal wakeup** | `DeliverSignal` locks the execution row (`FOR UPDATE` in Postgres) before inserting the signal and waking `waiting` executions, serializing with `CommitTurn`. |
 | **Duplicate workflow trigger** | The execution ID is derived from `(queue, idempotency_key)`, so a second create finds and returns the existing execution. |
 | **Old and new code running side by side** | Workers claim only registered workflows, and a journal mismatch releases the execution for another worker (ADR-0008). |
-| **Operator retries a failed execution** | The failed step at the end of the journal re-runs with a fresh retry budget. Completed steps, and failures the workflow already handled, are replayed. |
+| **Operator retries a failed execution** | The failed step at the end of the journal re-runs with a fresh retry budget. Completed steps, and failures followed by later events, are replayed. Repeating an at-most-once step whose side effect may have happened needs confirmation. |
 | **Poison pill / Crash loop** | `Attempt` increments on each lease expiry or journal mismatch and returns to 0 when a journal event is committed. Reaching `MaxAttempts` without progress transitions to `failed` with full error details. |
 | **Graceful shutdown** | On `SIGTERM`, stop Poller and Recoverer, let Runners finish their current step and release their executions, let the Checkpointer finish, then stop the Heartbeater. After `ShutdownGracePeriod` (20 s), cancel running steps, discard errors caused by that cancellation (an at-most-once step records its outcome as unknown instead), and release the executions to `pending` without counting an `Attempt`. After a further `ShutdownCancelTimeout` (5 s) the worker stops regardless: a step that ignores cancellation, or a commit that storage still has not accepted, is left to lease expiry. |
 

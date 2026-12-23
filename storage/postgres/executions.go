@@ -3,7 +3,6 @@ package postgres
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -207,22 +206,24 @@ func (s *Store) CancelExecution(ctx context.Context, execID string) error {
 	})
 }
 
-func (s *Store) RetryExecution(ctx context.Context, execID string) error {
+func (s *Store) RetryExecution(ctx context.Context, execID string, retry storage.RetryRequest) error {
+	if err := retry.Validate(); err != nil {
+		return describe("retry execution", err)
+	}
 	return s.inTx(ctx, "retry execution", func(tx pgx.Tx) error {
 		exec, err := lockExecution(ctx, tx, execID)
 		if err != nil {
 			return err
 		}
-		if exec.status != storage.StatusFailed && exec.status != storage.StatusCanceled {
-			return fmt.Errorf("%w: can only retry failed or canceled executions (current status: %s)", storage.ErrInvalidTransition, exec.status)
-		}
-
-		now := s.now()
-		lastSeq, err := lastJournalSeq(ctx, tx, execID)
+		outline, err := journalOutline(ctx, tx, execID)
 		if err != nil {
 			return err
 		}
-		marker := storage.JournalEvent{ExecutionID: execID, Seq: lastSeq + 1, Type: storage.EventRetryMarker, CreatedAt: now}
+		now := s.now()
+		marker, alreadyApplied, err := retry.Resolve(execID, exec.status, outline, now)
+		if err != nil || alreadyApplied {
+			return err
+		}
 		if err := insertJournalEvent(ctx, tx, marker); err != nil {
 			return err
 		}

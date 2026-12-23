@@ -355,7 +355,7 @@ func callEveryMethod(ctx context.Context, store storage.Store) map[storagetest.M
 	errs[storagetest.MethodDeliverSignal] = store.DeliverSignal(ctx, "a", storage.Signal{ID: "s", Name: "s"})
 	_, errs[storagetest.MethodListUnconsumedSignals] = store.ListUnconsumedSignals(ctx, "a", "")
 	errs[storagetest.MethodCancelExecution] = store.CancelExecution(ctx, "a")
-	errs[storagetest.MethodRetryExecution] = store.RetryExecution(ctx, "a")
+	errs[storagetest.MethodRetryExecution] = store.RetryExecution(ctx, "a", storage.RetryRequest{ID: "retry"})
 	_, errs[storagetest.MethodGetExecution] = store.GetExecution(ctx, "a")
 	_, errs[storagetest.MethodLoadJournal] = store.LoadJournal(ctx, "a")
 	_, errs[storagetest.MethodListExecutions] = store.ListExecutions(ctx, storage.ListExecutionsFilter{})

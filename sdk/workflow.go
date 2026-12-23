@@ -7,6 +7,7 @@ import (
 	"log/slog"
 
 	"github.com/edmlovers/camille/engine"
+	"github.com/edmlovers/camille/storage"
 )
 
 type (
@@ -17,6 +18,8 @@ type (
 	OutcomeUnknownError  = engine.OutcomeUnknownError
 	PayloadTooLargeError = engine.PayloadTooLargeError
 	JournalTooLongError  = engine.JournalTooLongError
+
+	RepeatNotConfirmedError = storage.RepeatNotConfirmedError
 )
 
 var (

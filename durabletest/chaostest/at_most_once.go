@@ -245,7 +245,7 @@ func atMostOnceDoesNotRunWhenShutdownInterruptsItsStart(w *world) {
 	w.expectPayment("payment-1", effects, 0, handledUnknown, storage.EventStepStarted, storage.EventStepOutcomeUnknown)
 }
 
-func atMostOnceIsNotRepeatedAfterCancelAndRetry(w *world) {
+func atMostOnceIsRepeatedOnlyWithConfirmation(w *world) {
 	effects := &sideEffects{}
 	step := w.blockingStep()
 	wf := payment(effects, step.run)
@@ -260,10 +260,17 @@ func atMostOnceIsNotRepeatedAfterCancelAndRetry(w *world) {
 	w.awaitStatus("payment-1", storage.StatusCanceled)
 	w.expectJournal("payment-1", storage.EventStepStarted, storage.EventStepOutcomeUnknown)
 	step.release()
-	if err := worker.client.Retry(context.Background(), "payment-1"); err != nil {
+	var unconfirmed *sdk.RepeatNotConfirmedError
+	if err := worker.client.Retry(context.Background(), "payment-1"); !errors.As(err, &unconfirmed) {
+		w.t.Fatalf("expected the retry to need confirmation, got %v", err)
+	}
+	w.expectJournal("payment-1", storage.EventStepStarted, storage.EventStepOutcomeUnknown)
+	worker.faults.DropResponse(storagetest.Target{Method: storagetest.MethodRetryExecution, Times: 2})
+	if err := worker.client.Retry(context.Background(), "payment-1", sdk.WithConfirmedRepeat(unconfirmed.StartSeq)); err != nil {
 		w.t.Fatalf("Retry: %v", err)
 	}
-	w.expectPayment("payment-1", effects, 1, handledUnknown, storage.EventStepStarted, storage.EventStepOutcomeUnknown, storage.EventRetryMarker)
+	w.expectPayment("payment-1", effects, 2, "finished", storage.EventStepStarted, storage.EventStepOutcomeUnknown,
+		storage.EventRetryMarker, storage.EventStepStarted, storage.EventStepCompleted)
 }
 
 func (w *world) expectStartsCoverSideEffects(execID, stepKey string, effects *sideEffects) (unknown bool) {

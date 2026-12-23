@@ -56,6 +56,63 @@ func TestSignalRetriedAfterDroppedResponseIsDeliveredOnce(t *testing.T) {
 	})
 }
 
+func failedExecution(t *testing.T, store storage.Store) {
+	t.Helper()
+	if _, _, err := store.CreateExecution(context.Background(), storage.Execution{ID: "failed", WorkflowName: "greeting", Status: storage.StatusFailed}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func expectRetryMarkers(t *testing.T, store storage.Store, want int) {
+	t.Helper()
+	journal, err := store.LoadJournal(context.Background(), "failed")
+	if err != nil || len(journal) != want {
+		t.Fatalf("expected %d retry markers, got %+v err=%v", want, journal, err)
+	}
+}
+
+func TestRetryRetriedAfterDroppedResponseIsAppliedOnce(t *testing.T) {
+	withFaultyClient(t, func(t *testing.T, faults *storagetest.FaultyStore, store storage.Store, client *sdk.Client) {
+		failedExecution(t, store)
+		faults.Fail(storagetest.Target{Method: storagetest.MethodRetryExecution, Times: 1})
+		faults.DropResponse(storagetest.Target{Method: storagetest.MethodRetryExecution, Times: 2})
+		if err := client.Retry(context.Background(), "failed"); err != nil {
+			t.Fatalf("Retry: %v", err)
+		}
+		expectRetryMarkers(t, store, 1)
+	})
+}
+
+func TestCallerCanResendARetryByItsID(t *testing.T) {
+	withFaultyClient(t, func(t *testing.T, faults *storagetest.FaultyStore, store storage.Store, client *sdk.Client) {
+		ctx := context.Background()
+		failedExecution(t, store)
+		lost := faults.DropResponse(storagetest.Target{Method: storagetest.MethodRetryExecution})
+		if err := client.Retry(ctx, "failed", sdk.WithRetryID("incident-7")); err == nil {
+			t.Fatal("expected an error while every response is lost")
+		}
+		lost.Release()
+		claimed, err := store.ClaimExecutions(ctx, "worker", "", []string{"greeting"}, time.Minute, 1)
+		if err != nil || len(claimed) != 1 {
+			t.Fatalf("ClaimExecutions: %+v err=%v", claimed, err)
+		}
+		held := claimed[0].Execution
+		if _, err := store.CommitTurn(ctx, storage.CommitTurnRequest{
+			ExecutionID: held.ID, CommitID: "fail", LeaseToken: held.LeaseToken, ExpectedVersion: held.Version, NewStatus: storage.StatusFailed,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := client.Retry(ctx, "failed", sdk.WithRetryID("incident-7")); err != nil {
+			t.Fatalf("expected the resent retry to succeed, got %v", err)
+		}
+		expectRetryMarkers(t, store, 1)
+		if err := client.Retry(ctx, "failed"); err != nil {
+			t.Fatalf("expected a new retry to be applied, got %v", err)
+		}
+		expectRetryMarkers(t, store, 2)
+	})
+}
+
 func TestClientCallsGiveUpDuringAnOutage(t *testing.T) {
 	calls := map[string]func(ctx context.Context, client *sdk.Client) error{
 		"Start": func(ctx context.Context, client *sdk.Client) error {
@@ -64,6 +121,9 @@ func TestClientCallsGiveUpDuringAnOutage(t *testing.T) {
 		},
 		"Signal": func(ctx context.Context, client *sdk.Client) error {
 			return sdk.Signal(ctx, client, "any", "sig", "go", 1)
+		},
+		"Retry": func(ctx context.Context, client *sdk.Client) error {
+			return client.Retry(ctx, "any")
 		},
 	}
 	faultsByName := map[string]func(*storagetest.FaultyStore){

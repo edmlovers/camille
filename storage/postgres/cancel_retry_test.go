@@ -3,6 +3,7 @@ package postgres_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,22 @@ func expectJournal(t *testing.T, store storage.Store, execID string, want ...sto
 	}
 	if !reflect.DeepEqual(journal, want) {
 		t.Fatalf("unexpected journal\n got: %+v\nwant: %+v", journal, want)
+	}
+}
+
+func expectMarkers(t *testing.T, store storage.Store, execID string, want int) {
+	t.Helper()
+	journal, err := store.LoadJournal(context.Background(), execID)
+	if err != nil {
+		t.Fatalf("LoadJournal(%q): %v", execID, err)
+	}
+	for _, ev := range journal {
+		if ev.Type == storage.EventRetryMarker {
+			want--
+		}
+	}
+	if want != 0 {
+		t.Fatalf("unexpected number of retry markers in %+v", journal)
 	}
 }
 
@@ -93,7 +110,7 @@ func TestRetryFinishedExecution(t *testing.T) {
 			finished.Status = status
 			want := mustCreate(t, store, finished)
 			clock.Advance(time.Second)
-			if err := store.RetryExecution(context.Background(), want.ID); err != nil {
+			if err := store.RetryExecution(context.Background(), want.ID, storage.RetryRequest{ID: "retry"}); err != nil {
 				t.Fatalf("RetryExecution(%s): %v", status, err)
 			}
 			want.Status = storage.StatusPending
@@ -107,7 +124,7 @@ func TestRetryFinishedExecution(t *testing.T) {
 			want.Version++
 			want.UpdatedAt = clock.Now()
 			expectExecution(t, mustGet(t, store, want.ID), want)
-			expectJournal(t, store, want.ID, storage.JournalEvent{ExecutionID: want.ID, Seq: 1, Type: storage.EventRetryMarker, CreatedAt: clock.Now()})
+			expectJournal(t, store, want.ID, storage.JournalEvent{ExecutionID: want.ID, Seq: 1, Type: storage.EventRetryMarker, StepKey: "retry", CreatedAt: clock.Now()})
 		}
 	})
 }
@@ -117,16 +134,17 @@ func TestRetryNumbersMarkersPerExecution(t *testing.T) {
 		ctx := context.Background()
 		mustCreate(t, store, storage.Execution{ID: "other", Status: storage.StatusFailed})
 		mustCreate(t, store, storage.Execution{ID: "exec", Status: storage.StatusFailed})
-		if err := store.RetryExecution(ctx, "other"); err != nil {
+		if err := store.RetryExecution(ctx, "other", storage.RetryRequest{ID: "retry"}); err != nil {
 			t.Fatal(err)
 		}
 		var want []storage.JournalEvent
 		for seq := range int64(3) {
 			clock.Advance(time.Second)
-			if err := store.RetryExecution(ctx, "exec"); err != nil {
+			id := fmt.Sprint("retry-", seq)
+			if err := store.RetryExecution(ctx, "exec", storage.RetryRequest{ID: id}); err != nil {
 				t.Fatalf("RetryExecution: %v", err)
 			}
-			want = append(want, storage.JournalEvent{ExecutionID: "exec", Seq: seq + 1, Type: storage.EventRetryMarker, CreatedAt: clock.Now()})
+			want = append(want, storage.JournalEvent{ExecutionID: "exec", Seq: seq + 1, Type: storage.EventRetryMarker, StepKey: id, CreatedAt: clock.Now()})
 			if err := store.CancelExecution(ctx, "exec"); err != nil {
 				t.Fatalf("CancelExecution: %v", err)
 			}
@@ -139,7 +157,7 @@ func TestRetryRejectsUnfinishedAndCompletedExecutions(t *testing.T) {
 	onEachBackend(t, func(t *testing.T, store storage.Store, _ *storagetest.ManualClock) {
 		for _, status := range []storage.ExecutionStatus{storage.StatusPending, storage.StatusRunning, storage.StatusWaiting, storage.StatusCompleted} {
 			want := mustCreate(t, store, storage.Execution{ID: string(status), Status: status})
-			if err := store.RetryExecution(context.Background(), want.ID); !errors.Is(err, storage.ErrInvalidTransition) {
+			if err := store.RetryExecution(context.Background(), want.ID, storage.RetryRequest{ID: "retry"}); !errors.Is(err, storage.ErrInvalidTransition) {
 				t.Fatalf("RetryExecution(%s): expected ErrInvalidTransition, got %v", status, err)
 			}
 			expectExecution(t, mustGet(t, store, want.ID), want)
@@ -149,15 +167,15 @@ func TestRetryRejectsUnfinishedAndCompletedExecutions(t *testing.T) {
 }
 
 func TestConcurrentRetryAppendsOneMarker(t *testing.T) {
-	onEachBackend(t, func(t *testing.T, store storage.Store, clock *storagetest.ManualClock) {
+	onEachBackend(t, func(t *testing.T, store storage.Store, _ *storagetest.ManualClock) {
 		mustCreate(t, store, storage.Execution{ID: "exec", Status: storage.StatusFailed})
 		var succeeded atomic.Int32
 		var wg sync.WaitGroup
 		start := make(chan struct{})
-		for range 8 {
+		for i := range 8 {
 			wg.Go(func() {
 				<-start
-				err := store.RetryExecution(context.Background(), "exec")
+				err := store.RetryExecution(context.Background(), "exec", storage.RetryRequest{ID: fmt.Sprint("retry-", i)})
 				if err == nil {
 					succeeded.Add(1)
 				} else if !errors.Is(err, storage.ErrInvalidTransition) {
@@ -170,7 +188,7 @@ func TestConcurrentRetryAppendsOneMarker(t *testing.T) {
 		if succeeded.Load() != 1 {
 			t.Fatalf("expected 1 successful retry, got %d", succeeded.Load())
 		}
-		expectJournal(t, store, "exec", storage.JournalEvent{ExecutionID: "exec", Seq: 1, Type: storage.EventRetryMarker, CreatedAt: clock.Now()})
+		expectMarkers(t, store, "exec", 1)
 	})
 }
 
@@ -180,7 +198,7 @@ func TestMissingExecutionIsNotFound(t *testing.T) {
 		_, loadErr := store.LoadJournal(ctx, "missing")
 		for operation, err := range map[string]error{
 			"CancelExecution": store.CancelExecution(ctx, "missing"),
-			"RetryExecution":  store.RetryExecution(ctx, "missing"),
+			"RetryExecution":  store.RetryExecution(ctx, "missing", storage.RetryRequest{ID: "retry"}),
 			"LoadJournal":     loadErr,
 		} {
 			if !errors.Is(err, storage.ErrNotFound) {
@@ -199,7 +217,7 @@ func TestRetryIsAtomic(t *testing.T) {
 			store := postgrestest.NewStoreOn(t, pool, fixedClock(baseTime))
 			want := mustCreate(t, store, storage.Execution{ID: "exec", Status: storage.StatusFailed, Error: "boom"})
 			rejectWrites(t, pool, table, "XX000")
-			if err := store.RetryExecution(context.Background(), "exec"); err == nil {
+			if err := store.RetryExecution(context.Background(), "exec", storage.RetryRequest{ID: "retry"}); err == nil {
 				t.Fatal("expected the rejected write to fail the retry")
 			}
 			expectExecution(t, mustGet(t, store, "exec"), want)
@@ -224,12 +242,12 @@ func TestLoadJournalReturnsEventsInSequence(t *testing.T) {
 		INSERT INTO camille_journal_events (execution_id, seq, type, step_key, attempt, payload, error, wakeup_at, created_at)
 		VALUES ('exec', 2, 'step_retry_scheduled', 'charge', 3, NULL, 'declined', $2, $1),
 		       ('exec', 1, 'step_completed', 'reserve', 1, '\x00ff', '', NULL, $1)`, baseTime, baseTime.Add(time.Minute))
-	if err := store.RetryExecution(context.Background(), "exec"); err != nil {
+	if err := store.RetryExecution(context.Background(), "exec", storage.RetryRequest{ID: "retry"}); err != nil {
 		t.Fatalf("RetryExecution: %v", err)
 	}
 	expectJournal(t, store, "exec",
 		storage.JournalEvent{ExecutionID: "exec", Seq: 1, Type: storage.EventStepCompleted, StepKey: "reserve", Attempt: 1, Payload: []byte{0x00, 0xff}, CreatedAt: baseTime},
 		storage.JournalEvent{ExecutionID: "exec", Seq: 2, Type: storage.EventStepRetryScheduled, StepKey: "charge", Attempt: 3, Error: "declined", WakeupAt: at(time.Minute), CreatedAt: baseTime},
-		storage.JournalEvent{ExecutionID: "exec", Seq: 3, Type: storage.EventRetryMarker, CreatedAt: baseTime},
+		storage.JournalEvent{ExecutionID: "exec", Seq: 3, Type: storage.EventRetryMarker, StepKey: "retry", CreatedAt: baseTime},
 	)
 }

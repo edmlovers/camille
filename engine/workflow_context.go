@@ -148,67 +148,18 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 		}})
 	}
 
-	priorAttempts, startedAttempt, started := 0, 0, false
-	for {
-		if opts.AtMostOnce {
-			startedAttempt, started = w.replayStepStart(stepKey)
-		}
-		ev, found := w.recordedEvent()
-		if !found || ev.Type != storage.EventStepRetryScheduled {
-			break
-		}
-		if ev.StepKey != stepKey {
-			w.abortMismatch(ev, storage.EventStepCompleted, stepKey, "")
-		}
-		priorAttempts = ev.Attempt
-		w.cursor++
-	}
-
-	if ev, found := w.recordedEvent(); found {
-		switch ev.Type {
-		case storage.EventStepCompleted:
-			if ev.StepKey != stepKey {
-				w.abortMismatch(ev, storage.EventStepCompleted, stepKey, "")
-			}
-			w.cursor++
-			return ev.Payload, nil
-
-		case storage.EventStepFailed:
-			if ev.StepKey != stepKey {
-				w.abortMismatch(ev, storage.EventStepFailed, stepKey, "")
-			}
-			w.cursor++
-			if tooLarge := recordedOversizedResult(ev); tooLarge != nil {
-				panic(limitExceeded{err: tooLarge})
-			}
-			return nil, &StepError{StepKey: stepKey, Message: ev.Error}
-
-		case storage.EventStepOutcomeUnknown:
-			if ev.StepKey != stepKey {
-				w.abortMismatch(ev, storage.EventStepOutcomeUnknown, stepKey, "")
-			}
-			w.cursor++
-			return nil, &OutcomeUnknownError{StepKey: stepKey, Attempt: ev.Attempt, Reason: ev.Error}
-
-		case storage.EventStepStarted:
-			detail := ""
-			if ev.StepKey == stepKey {
-				detail = detailStepNotAtMostOnce
-			}
-			w.abortMismatch(ev, storage.EventStepCompleted, stepKey, detail)
-
-		default:
-			w.abortMismatch(ev, storage.EventStepCompleted, stepKey, "")
-		}
+	recorded := w.replayStep(stepKey, opts)
+	if recorded.settled {
+		return recorded.payload, recorded.err
 	}
 
 	if w.replayOnly {
 		panic(suspendReplayDone{})
 	}
 
-	if started {
+	if recorded.openStart {
 		w.requireJournalRoom(fmt.Sprintf("the unknown outcome of step %q", stepKey), 1)
-		return nil, w.recordOutcomeUnknown(stepKey, startedAttempt, reasonNoOutcomeRecorded)
+		return nil, w.recordOutcomeUnknown(stepKey, recorded.attempt, reasonNoOutcomeRecorded)
 	}
 
 	w.stopIfInterrupted()
@@ -217,7 +168,7 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 	}
 	w.requireJournalRoom(fmt.Sprintf("step %q", stepKey), opts.eventsPerAttempt())
 
-	attempt := priorAttempts + 1
+	attempt := recorded.attempt + 1
 	if opts.AtMostOnce {
 		w.recordStepStart(stepKey, attempt)
 		if interruptionOf(w.ctx) != nil {
@@ -255,7 +206,7 @@ func (w *WorkflowContext) RunStep(stepKey string, fn func(context.Context) ([]by
 		w.checkpoint([]storage.JournalEvent{{
 			ExecutionID: w.exec.ID,
 			Seq:         w.nextSeq(),
-			Type:        storage.EventStepFailed,
+			Type:        storage.EventStepResultTooLarge,
 			StepKey:     stepKey,
 			Attempt:     attempt,
 			Error:       recordableText(tooLarge.Error()),
