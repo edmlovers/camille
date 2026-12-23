@@ -59,11 +59,7 @@ func (w WorkflowDef[In, Out]) Name() string { return w.name }
 func (w WorkflowDef[In, Out]) Wrap() engine.WorkflowFunc {
 	return func(wctx *engine.WorkflowContext, rawInput []byte) ([]byte, error) {
 		var in In
-		if len(rawInput) > 0 {
-			if err := wctx.Codec().Unmarshal(rawInput, &in); err != nil {
-				return nil, fmt.Errorf("camille: unmarshal workflow %q input: %w", w.name, err)
-			}
-		}
+		wctx.DecodeInput(rawInput, &in)
 		out, err := w.fn(&Context{wctx: wctx}, in)
 		if err != nil {
 			return nil, err

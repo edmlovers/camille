@@ -53,11 +53,7 @@ func Step[T any](ctx *Context, stepKey string, fn func(context.Context) (T, erro
 	}
 
 	var out T
-	if len(raw) > 0 {
-		if err := ctx.wctx.Codec().Unmarshal(raw, &out); err != nil {
-			return zero, fmt.Errorf("camille: unmarshal step %q output: %w", stepKey, err)
-		}
-	}
+	ctx.wctx.DecodeStepResult(raw, &out)
 	return out, nil
 }
 

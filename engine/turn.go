@@ -190,7 +190,7 @@ func (t *turn) mismatchEnding(err error) ending {
 	}
 }
 
-func (t *turn) endingForPanic(recovered any) ending {
+func (t *turn) endingForPanic(wctx *WorkflowContext, recovered any) ending {
 	switch v := recovered.(type) {
 	case suspendWait:
 		return ending{commit: &storage.CommitTurnRequest{
@@ -213,10 +213,11 @@ func (t *turn) endingForPanic(recovered any) ending {
 	if cause := interruptionOf(t.ctx); cause != nil {
 		return endingFor(cause)
 	}
-	if exceeded, ok := recovered.(uncatchableFailure); ok {
-		return failedEnding(exceeded.err)
+	failure := failureFromPanic(recovered)
+	if mismatch := wctx.mismatchBeforeJournalEnd(failure); mismatch != nil {
+		return t.mismatchEnding(mismatch)
 	}
-	return failedEnding(fmt.Errorf("workflow panic: %v", recovered))
+	return failedEnding(failure)
 }
 
 func (t *turn) play() (end ending) {
@@ -251,7 +252,7 @@ func (t *turn) play() (end ending) {
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			end = t.endingForPanic(recovered)
+			end = t.endingForPanic(wctx, recovered)
 		}
 	}()
 
@@ -260,7 +261,7 @@ func (t *turn) play() (end ending) {
 	if cause != nil && (err != nil || !errors.Is(cause, errShutdown)) {
 		return endingFor(cause)
 	}
-	if mismatch := wctx.unreplayedEvent(); mismatch != nil {
+	if mismatch := wctx.mismatchBeforeJournalEnd(err); mismatch != nil {
 		return t.mismatchEnding(mismatch)
 	}
 	if err != nil {

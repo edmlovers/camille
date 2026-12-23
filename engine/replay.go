@@ -41,16 +41,22 @@ func Replay(ctx context.Context, execID string, wf WorkflowFunc, input []byte, j
 				err = nil
 			case abortDeterminism:
 				err = v.err
-			case uncatchableFailure:
-				res = ReplayResult{Completed: true, WorkflowErr: v.err}
 			default:
+				failure := failureFromPanic(r)
+				if err = wctx.mismatchBeforeJournalEnd(failure); err != nil {
+					return
+				}
+				if _, recorded := r.(uncatchableFailure); recorded {
+					res = ReplayResult{Completed: true, WorkflowErr: failure}
+					return
+				}
 				err = fmt.Errorf("camille: unexpected panic during replay: %v", r)
 			}
 		}
 	}()
 
 	out, wfErr := wf(wctx, input)
-	if mismatch := wctx.unreplayedEvent(); mismatch != nil {
+	if mismatch := wctx.mismatchBeforeJournalEnd(wfErr); mismatch != nil {
 		return ReplayResult{}, mismatch
 	}
 	return ReplayResult{

@@ -130,18 +130,51 @@ func (w *WorkflowContext) unconsumedSignals(name string) []storage.Signal {
 	return signals
 }
 
-func (w *WorkflowContext) unreplayedEvent() error {
+func (w *WorkflowContext) mismatchBeforeJournalEnd(failure error) error {
 	ev, found := w.recordedEvent()
 	if !found {
 		return nil
+	}
+	detail := "workflow returned before reaching a recorded event"
+	if failure != nil {
+		detail = fmt.Sprintf("workflow failed before reaching a recorded event: %s", recordableText(failure.Error()))
 	}
 	return &DeterminismError{
 		ExecutionID:  w.exec.ID,
 		Seq:          ev.Seq,
 		ExpectedType: ev.Type,
 		ExpectedKey:  ev.StepKey,
-		Detail:       "workflow returned before reaching a recorded event",
+		Detail:       detail,
 	}
+}
+
+func (w *WorkflowContext) DecodeInput(input []byte, target any) {
+	if len(input) == 0 {
+		return
+	}
+	if err := w.codec.Unmarshal(input, target); err != nil {
+		panic(abortDeterminism{err: &DeterminismError{
+			ExecutionID: w.exec.ID,
+			Detail:      fmt.Sprintf("this code cannot decode the workflow input: %s", recordableText(err.Error())),
+		}})
+	}
+}
+
+func (w *WorkflowContext) DecodeStepResult(payload []byte, target any) {
+	if len(payload) == 0 {
+		return
+	}
+	if err := w.codec.Unmarshal(payload, target); err != nil {
+		completed := w.journal[w.cursor-1]
+		w.abortMismatch(completed, completed.Type, completed.StepKey, fmt.Sprintf("this code cannot decode the recorded step result: %s", recordableText(err.Error())))
+	}
+}
+
+func failureFromPanic(recovered any) error {
+	if failure, ok := recovered.(uncatchableFailure); ok {
+		return failure.err
+	}
+	return fmt.Errorf("workflow panic: %v", recovered)
 }
 
 func (w *WorkflowContext) abortMismatch(ev storage.JournalEvent, actualType storage.EventType, actualKey string, detail string) {
