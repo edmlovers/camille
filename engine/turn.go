@@ -93,6 +93,7 @@ type turn struct {
 	finish   func()
 	draining <-chan struct{}
 	worker   *worker
+	lease    *heldLease
 	logger   *slog.Logger
 }
 
@@ -110,9 +111,13 @@ func (t *turn) commit(req storage.CommitTurnRequest) (storage.ExecutionStatus, e
 	req.CommitID = rand.Text()
 	req.LeaseToken = t.exec.LeaseToken
 	req.ExpectedVersion = t.version
+	sentAt := time.Now()
 	result, err := t.worker.checkpointer.submit(req, t.logger)
 	if err != nil {
 		return "", err
+	}
+	if req.KeepLease {
+		t.lease.extendedSince(sentAt)
 	}
 	t.version = result.NewVersion
 	if len(req.Events) > 0 {
@@ -161,6 +166,10 @@ func (t *turn) checkpoint(events []storage.JournalEvent, consume *storage.Signal
 		ConsumeSignal: consume,
 	})
 	return err
+}
+
+func (t *turn) confirmLease() error {
+	return t.worker.heartbeater.confirm(t.ctx, t.lease)
 }
 
 func (t *turn) loadJournal() ([]storage.JournalEvent, error) {
@@ -283,7 +292,7 @@ func (t *turn) settle(end ending) (storage.ExecutionStatus, error) {
 	return t.exec.Status, end.err
 }
 
-func (t *turn) run() (letGo bool) {
+func (t *turn) run() (leaseGone bool) {
 	defer t.finish()
 	hooks, clock := t.worker.cfg.Hooks, t.worker.cfg.Clock
 	hookCtx := context.WithoutCancel(t.ctx)
@@ -294,17 +303,21 @@ func (t *turn) run() (letGo bool) {
 	return status != storage.StatusRunning || errors.Is(err, storage.ErrStaleLease) || errors.Is(err, storage.ErrNotFound)
 }
 
-func (w *worker) beginTurn(exec storage.Execution) *turn {
+func (w *worker) beginTurn(claimed claimedExecution) *turn {
+	exec := claimed.Execution
 	logger := w.cfg.Logger.With("execution_id", exec.ID, "workflow", exec.WorkflowName, "lease_token", exec.LeaseToken)
 	turnCtx, interrupt := context.WithCancelCause(w.working)
 	leaseCtx, releaseLease := context.WithCancel(w.heartbeater.ctx)
-	w.heartbeater.watch(heldLease{
+	lease := &heldLease{
 		ctx:         leaseCtx,
 		executionID: exec.ID,
 		token:       exec.LeaseToken,
 		interrupt:   interrupt,
 		logger:      logger,
-	})
+		renewing:    make(chan struct{}, 1),
+		extendedAt:  claimed.sentAt,
+	}
+	w.heartbeater.watch(lease)
 	return &turn{
 		exec:     exec,
 		version:  exec.Version,
@@ -313,6 +326,7 @@ func (w *worker) beginTurn(exec storage.Execution) *turn {
 		ctx:      turnCtx,
 		draining: w.accepting.Done(),
 		worker:   w,
+		lease:    lease,
 		logger:   logger,
 		finish: func() {
 			releaseLease()

@@ -100,16 +100,22 @@ func (s *workerStorage) recoverExpired(ctx context.Context) (int, error) {
 	})
 }
 
-func (s *workerStorage) claim(ctx context.Context, workflows []string, limit int) ([]storage.Execution, error) {
+type claimedExecution struct {
+	storage.Execution
+	sentAt time.Time
+}
+
+func (s *workerStorage) claim(ctx context.Context, workflows []string, limit int) ([]claimedExecution, error) {
 	if len(workflows) == 0 {
 		return nil, nil
 	}
+	sentAt := time.Now()
 	claimed, err := callStorage(ctx, s, max(s.leaseTTL, minStorageCallTimeout), func(ctx context.Context) ([]storage.ClaimedExecution, error) {
 		return s.proto.ClaimExecutions(ctx, s.leaseOwner, s.queue, workflows, s.leaseTTL, limit)
 	})
-	executions := make([]storage.Execution, len(claimed))
+	executions := make([]claimedExecution, len(claimed))
 	for i, claim := range claimed {
-		executions[i] = claim.Execution
+		executions[i] = claimedExecution{Execution: claim.Execution, sentAt: sentAt}
 	}
 	return executions, err
 }

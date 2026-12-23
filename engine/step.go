@@ -66,10 +66,12 @@ func (w *WorkflowContext) runStep(stepKey string, fn func(context.Context) ([]by
 	attempt := recorded.attempt + 1
 	if opts.AtMostOnce {
 		w.record(w.newStepEvent(storage.EventStepStarted, stepKey, attempt))
-		if interruptionOf(w.ctx) != nil {
-			return nil, w.recordOutcomeUnknown(stepKey, attempt, reasonShutdownAtStart)
+		if w.turn.confirmLease() != nil || interruptionOf(w.ctx) != nil {
+			return nil, w.recordOutcomeUnknown(stepKey, attempt, reasonInterruptedAtStart)
 		}
 		fn = w.containPanic(stepKey, fn)
+	} else if err := w.turn.confirmLease(); err != nil {
+		panic(interrupted{cause: err})
 	}
 	return w.recordStepOutcome(stepKey, attempt, opts, w.attemptStep(stepKey, attempt, fn, opts.Timeout))
 }

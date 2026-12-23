@@ -96,6 +96,8 @@ The Poller reserves Runner slots before claiming, up to `MaxConcurrency`. Each e
 
 `Engine.ProcessOnce` runs one round without these loops: recover, claim, and run the claimed turns. It uses the same call timeouts and a `LeaseOwner` that is unique per call. As a deliberate exception it recovers expired leases without the startup wait, because `durabletest` relies on recovery happening as soon as the virtual clock moves (ADR-0005). A claim whose response it loses is left to lease expiry.
 
+The Heartbeater counts a lease's age from when the claim or the last accepted extension was sent, on this process's monotonic clock, so a slow claim response brings the first renewal forward. A claim found again after a lost response has an unknown age and is renewed at once. Before a step runs, a lease older than half its TTL is renewed first, and the step waits for the store's answer, however long that takes. The local clock only decides when to ask, never that the lease is lost. A claim answered quickly costs no extra write.
+
 A lost lease or a cancellation cancels the active step's context, but never a pending commit: only the store's answer settles it. The Recoverer counts any definite answer from the store as a successful call. While waiting, it probes with a read of its own, so an idle or fully occupied worker still notices an outage.
 
 ### Turn-Based Journal Replay

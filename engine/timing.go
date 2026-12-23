@@ -16,6 +16,7 @@ const (
 type storageTiming struct {
 	renewInterval   time.Duration
 	renewTimeout    time.Duration
+	confirmAfter    time.Duration
 	recoverInterval time.Duration
 	callTimeout     time.Duration
 	backoff         RetryPolicy
@@ -27,6 +28,7 @@ func newStorageTiming(leaseTTL time.Duration) storageTiming {
 	return storageTiming{
 		renewInterval:   third,
 		renewTimeout:    third,
+		confirmAfter:    third + third/2,
 		recoverInterval: sixth,
 		callTimeout:     max(third, minStorageCallTimeout),
 		backoff: RetryPolicy{

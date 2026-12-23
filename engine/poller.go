@@ -2,38 +2,12 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"log/slog"
-	"sync"
 	"time"
 
 	"github.com/edmlovers/camille/storage"
 )
-
-type heldLeases struct {
-	mu     sync.Mutex
-	tokens map[string]int64
-}
-
-func (h *heldLeases) add(exec storage.Execution) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.tokens[exec.ID] = exec.LeaseToken
-}
-
-func (h *heldLeases) remove(exec storage.Execution) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.tokens[exec.ID] == exec.LeaseToken {
-		delete(h.tokens, exec.ID)
-	}
-}
-
-func (h *heldLeases) contains(exec storage.Execution) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	token, held := h.tokens[exec.ID]
-	return held && token == exec.LeaseToken
-}
 
 type poller struct {
 	storage      *workerStorage
@@ -43,16 +17,17 @@ type poller struct {
 	wake         <-chan struct{}
 	slots        chan struct{}
 	held         *heldLeases
-	claimed      chan<- storage.Execution
+	claimed      chan<- claimedExecution
 
 	claimOutcomeUnknown bool
+	nextCleanup         time.Time
 }
 
 func (p *poller) run(accepting, working context.Context) {
 	defer close(p.claimed)
 	p.pollUntilStopped(accepting, working)
 	if p.claimOutcomeUnknown {
-		if _, err := p.dispatch(p.reserveSlots(working), func(limit int) ([]storage.Execution, error) {
+		if _, err := p.dispatch(p.reserveSlots(working), func(limit int) ([]claimedExecution, error) {
 			return p.unansweredClaims(working, limit)
 		}); err != nil {
 			p.logger.Warn("camille: could not release executions claimed during shutdown", "error", err)
@@ -67,7 +42,8 @@ func (p *poller) pollUntilStopped(accepting, working context.Context) {
 		if reserved == 0 {
 			return
 		}
-		dispatched, err := p.dispatch(reserved, func(limit int) ([]storage.Execution, error) {
+		p.forgetLostClaims(working)
+		dispatched, err := p.dispatch(reserved, func(limit int) ([]claimedExecution, error) {
 			return p.acquire(working, limit)
 		})
 		if err != nil {
@@ -85,19 +61,19 @@ func (p *poller) pollUntilStopped(accepting, working context.Context) {
 	}
 }
 
-func (p *poller) dispatch(reserved int, acquire func(limit int) ([]storage.Execution, error)) (int, error) {
+func (p *poller) dispatch(reserved int, acquire func(limit int) ([]claimedExecution, error)) (int, error) {
 	executions, err := acquire(reserved)
 	for range reserved - len(executions) {
 		p.slots <- struct{}{}
 	}
 	for _, exec := range executions {
-		p.held.add(exec)
+		p.held.add(exec.Execution)
 		p.claimed <- exec
 	}
 	return len(executions), err
 }
 
-func (p *poller) acquire(ctx context.Context, limit int) ([]storage.Execution, error) {
+func (p *poller) acquire(ctx context.Context, limit int) ([]claimedExecution, error) {
 	if p.claimOutcomeUnknown {
 		executions, err := p.unansweredClaims(ctx, limit)
 		if err != nil || len(executions) > 0 {
@@ -107,13 +83,13 @@ func (p *poller) acquire(ctx context.Context, limit int) ([]storage.Execution, e
 	return p.claim(ctx, limit)
 }
 
-func (p *poller) claim(ctx context.Context, limit int) ([]storage.Execution, error) {
+func (p *poller) claim(ctx context.Context, limit int) ([]claimedExecution, error) {
 	executions, err := p.storage.claim(ctx, p.workflows(), limit)
 	p.claimOutcomeUnknown = storage.IsTransient(err)
 	return executions, err
 }
 
-func (p *poller) unansweredClaims(ctx context.Context, limit int) ([]storage.Execution, error) {
+func (p *poller) unansweredClaims(ctx context.Context, limit int) ([]claimedExecution, error) {
 	if limit == 0 {
 		return nil, context.Cause(ctx)
 	}
@@ -123,7 +99,7 @@ func (p *poller) unansweredClaims(ctx context.Context, limit int) ([]storage.Exe
 	if err != nil {
 		return nil, err
 	}
-	var unanswered []storage.Execution
+	var unanswered []claimedExecution
 	for _, candidate := range running {
 		if candidate.LeaseOwner != p.storage.leaseOwner || p.held.contains(candidate) {
 			continue
@@ -138,11 +114,29 @@ func (p *poller) unansweredClaims(ctx context.Context, limit int) ([]storage.Exe
 			return unanswered, err
 		}
 		if err == nil && current.Status == storage.StatusRunning && current.LeaseToken == candidate.LeaseToken {
-			unanswered = append(unanswered, current)
+			unanswered = append(unanswered, claimedExecution{Execution: current})
 		}
 	}
 	p.claimOutcomeUnknown = false
 	return unanswered, nil
+}
+
+func (p *poller) forgetLostClaims(ctx context.Context) {
+	if time.Now().Before(p.nextCleanup) {
+		return
+	}
+	p.nextCleanup = time.Now().Add(p.storage.leaseTTL)
+	for _, exec := range p.held.unsettled() {
+		current, err := callStorage(ctx, p.storage, p.storage.timing.callTimeout, func(ctx context.Context) (storage.Execution, error) {
+			return p.storage.proto.GetExecution(ctx, exec.ID)
+		})
+		if storage.IsTransient(err) {
+			return
+		}
+		if errors.Is(err, storage.ErrNotFound) || err == nil && !current.IsLeasedUnder(exec.LeaseToken) {
+			p.held.remove(exec)
+		}
+	}
 }
 
 func (p *poller) reserveSlots(ctx context.Context) int {

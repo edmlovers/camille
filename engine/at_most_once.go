@@ -10,8 +10,8 @@ import (
 )
 
 const (
-	reasonNoOutcomeRecorded = "the step started but no outcome was recorded"
-	reasonShutdownAtStart   = "the worker shut down right after recording the start"
+	reasonNoOutcomeRecorded  = "the step started but no outcome was recorded"
+	reasonInterruptedAtStart = "the turn was interrupted right after recording the start, before the step ran"
 
 	detailStepNotAtMostOnce     = "the recorded step is at-most-once, but the workflow code runs it as an ordinary step"
 	detailRecordedWithoutStart  = "an at-most-once step must begin with its recorded start"

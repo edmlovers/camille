@@ -102,6 +102,53 @@ func supersededTurnKeepsNewerClaimOfItsWorker(w *world) {
 	}
 }
 
+type lateClaims struct {
+	storage.Store
+	delay time.Duration
+	lost  bool
+	late  atomic.Bool
+}
+
+func (s *lateClaims) ClaimExecutions(ctx context.Context, leaseOwner string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error) {
+	claimed, err := s.Store.ClaimExecutions(ctx, leaseOwner, queue, workflowNames, leaseTTL, limit)
+	if len(claimed) == 0 || !s.late.CompareAndSwap(false, true) {
+		return claimed, err
+	}
+	time.Sleep(s.delay)
+	if s.lost {
+		return nil, storagetest.ErrInjected
+	}
+	return claimed, err
+}
+
+func lateClaimKeepsItsLease(lost bool) func(w *world) {
+	return func(w *world) {
+		var runs atomic.Int32
+		wf := sdk.NewWorkflow("late", func(ctx *sdk.Context, _ struct{}) (string, error) {
+			return sdk.Step(ctx, "charge", func(context.Context) (string, error) {
+				runs.Add(1)
+				time.Sleep(w.ttl)
+				return "charged", nil
+			})
+		})
+		other := w.worker("other").start()
+		time.Sleep(w.ttl + w.ttl/2)
+		slow := *w
+		slow.connect = func(clock storage.Clock) storage.Store {
+			return &lateClaims{Store: w.connect(clock), delay: 3 * w.ttl / 4, lost: lost}
+		}
+		worker := slow.worker("slow")
+		sdk.Register(worker.engine, wf)
+		startAs(w, wf, "late-1", struct{}{})
+		worker.start()
+		w.await("the slow claim", func() bool { return w.execution("late-1").LeaseToken == 1 })
+		sdk.Register(other.engine, wf)
+		if exec := w.awaitStatus("late-1", storage.StatusCompleted); exec.LeaseToken != 1 || runs.Load() != 1 {
+			w.t.Fatalf("expected one run under the first claim, got %d and token %d", runs.Load(), exec.LeaseToken)
+		}
+	}
+}
+
 func deferredStepWaitsForTheWorkflowToEnd(w *world) {
 	charge := w.blockingStep()
 	var releases atomic.Int32

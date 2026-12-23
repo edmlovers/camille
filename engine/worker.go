@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"sync"
 	"time"
-
-	"github.com/edmlovers/camille/storage"
 )
 
 type worker struct {
@@ -76,8 +74,8 @@ func (e *Engine) Run(ctx context.Context) error {
 	for range e.cfg.MaxConcurrency {
 		slots <- struct{}{}
 	}
-	claimed := make(chan storage.Execution)
-	held := &heldLeases{tokens: make(map[string]int64)}
+	claimed := make(chan claimedExecution)
+	held := &heldLeases{claims: make(map[string]heldClaim)}
 	poller := &poller{
 		storage:      w.storage,
 		pollInterval: e.cfg.PollInterval,
@@ -106,7 +104,7 @@ func (e *Engine) Run(ctx context.Context) error {
 	return nil
 }
 
-func (w *worker) recoverAndClaim(ctx context.Context, workflows []string, limit int) ([]storage.Execution, error) {
+func (w *worker) recoverAndClaim(ctx context.Context, workflows []string, limit int) ([]claimedExecution, error) {
 	for {
 		recovered, err := w.storage.recoverExpired(ctx)
 		if err != nil {

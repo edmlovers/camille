@@ -25,6 +25,8 @@ func Run(t *testing.T, backend Backend) {
 	backend.run(t, "DroppedClaimDuringShutdownIsReleased", droppedClaimDuringShutdownIsReleased)
 	backend.run(t, "LateTurnEndKeepsNewerClaim", lateTurnEndKeepsNewerClaim())
 	backend.run(t, "SupersededTurnKeepsNewerClaimOfItsWorker", supersededTurnKeepsNewerClaimOfItsWorker)
+	backend.run(t, "LateClaimResponseKeepsItsLease", lateClaimKeepsItsLease(false))
+	backend.run(t, "LostClaimFoundLateKeepsItsLease", lateClaimKeepsItsLease(true))
 	backend.run(t, "DeferredStepWaitsForTheWorkflowToEnd", deferredStepWaitsForTheWorkflowToEnd)
 	backend.run(t, "CrashedWorkerIsRecoveredDespiteErrors", crashedWorkerIsRecoveredDespiteErrors)
 	backend.run(t, "PartitionedWorkerRecordsNothing", partitionedWorkerRecordsNothing)
