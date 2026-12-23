@@ -92,6 +92,9 @@ func (s *Store) CreateExecution(ctx context.Context, exec storage.Execution) (st
 				return err
 			}
 			stored, err = getExecution(ctx, tx, exec.ID)
+			if err == nil {
+				return exec.RequireSameWorkflow(stored)
+			}
 			if !errors.Is(err, storage.ErrNotFound) {
 				return err
 			}
@@ -104,11 +107,17 @@ func (s *Store) CreateExecution(ctx context.Context, exec storage.Execution) (st
 }
 
 func (s *Store) GetExecution(ctx context.Context, execID string) (storage.Execution, error) {
+	if err := storage.ValidateName(storage.NameExecutionID, execID); err != nil {
+		return storage.Execution{}, describe("get execution", err)
+	}
 	exec, err := getExecution(ctx, s.pool, execID)
 	return exec, describe("get execution", err)
 }
 
 func (s *Store) ListExecutions(ctx context.Context, filter storage.ListExecutionsFilter) ([]storage.Execution, error) {
+	if err := filter.Validate(); err != nil {
+		return nil, describe("list executions", err)
+	}
 	var conditions []string
 	var args []any
 	placeholder := func(value any) string {
@@ -171,6 +180,9 @@ func requireExecution(ctx context.Context, q querier, execID string) error {
 }
 
 func (s *Store) CancelExecution(ctx context.Context, execID string) error {
+	if err := storage.ValidateName(storage.NameExecutionID, execID); err != nil {
+		return describe("cancel execution", err)
+	}
 	return s.inTx(ctx, "cancel execution", func(tx pgx.Tx) error {
 		exec, err := lockExecution(ctx, tx, execID)
 		if err != nil || exec.Status.IsTerminal() {
@@ -192,7 +204,7 @@ func (s *Store) CancelExecution(ctx context.Context, execID string) error {
 }
 
 func (s *Store) RetryExecution(ctx context.Context, execID string, retry storage.RetryRequest) error {
-	if err := retry.Validate(); err != nil {
+	if err := retry.Validate(execID); err != nil {
 		return describe("retry execution", err)
 	}
 	return s.inTx(ctx, "retry execution", func(tx pgx.Tx) error {

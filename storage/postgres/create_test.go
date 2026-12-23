@@ -168,6 +168,15 @@ func TestConcurrentCreateReturnsTheWinnersExecution(t *testing.T) {
 
 func TestCreateWaitsForInFlightDuplicateUnderSerializableDefault(t *testing.T) {
 	t.Parallel()
+	for _, workflow := range []string{"winner", "loser"} {
+		t.Run(workflow, func(t *testing.T) {
+			t.Parallel()
+			testCreateWaitsForInFlightDuplicate(t, workflow)
+		})
+	}
+}
+
+func testCreateWaitsForInFlightDuplicate(t *testing.T, workflow string) {
 	ctx := context.Background()
 	pool := postgrestest.NewPool(t)
 	config := pool.Config()
@@ -198,7 +207,7 @@ func TestCreateWaitsForInFlightDuplicateUnderSerializableDefault(t *testing.T) {
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		stored, created, err := store.CreateExecution(ctx, storage.Execution{ID: "exec", WorkflowName: "loser"})
+		stored, created, err := store.CreateExecution(ctx, storage.Execution{ID: "exec", WorkflowName: workflow})
 		done <- outcome{stored, created, err}
 	}()
 	select {
@@ -209,8 +218,16 @@ func TestCreateWaitsForInFlightDuplicateUnderSerializableDefault(t *testing.T) {
 	if err := competing.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got := <-done; got.err != nil || got.created || got.stored.WorkflowName != "winner" {
-		t.Fatalf("expected the winner's execution, got %+v", got)
+	got := <-done
+	if workflow == "winner" {
+		if got.err != nil || got.created || got.stored.ID != "exec" {
+			t.Fatalf("expected the winner's execution, got %+v", got)
+		}
+		return
+	}
+	var conflict *storage.WorkflowConflictError
+	if !errors.As(got.err, &conflict) || got.created || conflict.ExistingWorkflow != "winner" {
+		t.Fatalf("expected a conflict with the winner, got %+v", got)
 	}
 }
 

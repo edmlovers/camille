@@ -200,11 +200,14 @@ func runRetryCases(t *testing.T, newStore Factory, baseTime time.Time) {
 	})
 
 	for name, journal := range map[string][]storage.JournalEvent{
-		"NothingRecorded":       nil,
-		"KnownFailure":          {recorded(started, 1), recorded(failed, 1)},
-		"RetryScheduled":        {recorded(started, 1), recorded(scheduled, 1)},
-		"OrdinaryResultLost":    {recorded(lost, 1)},
-		"HandledUnknownOutcome": {recorded(started, 1), recorded(unknown, 1), recorded(storage.EventSleepScheduled, 0)},
+		"NothingRecorded":         nil,
+		"KnownFailure":            {recorded(started, 1), recorded(failed, 1)},
+		"RetryScheduled":          {recorded(started, 1), recorded(scheduled, 1)},
+		"OrdinaryResultLost":      {recorded(lost, 1)},
+		"HandledUnknownOutcome":   {recorded(started, 1), recorded(unknown, 1), recorded(storage.EventSleepScheduled, 0)},
+		"MovedPastUnknownOutcome": {recorded(started, 1), recorded(unknown, 1), recorded(storage.EventFailureHandled, 1)},
+		"MovedPastFailure":        {recorded(failed, 1), recorded(storage.EventFailureHandled, 1)},
+		"Misused":                 {recorded(storage.EventStepMisused, 1)},
 	} {
 		t.Run("RetryNeedsNoConfirmation/"+name, func(t *testing.T) {
 			store := open(t)

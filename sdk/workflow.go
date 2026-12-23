@@ -21,6 +21,8 @@ type (
 	JournalTooLongError  = engine.JournalTooLongError
 
 	RepeatNotConfirmedError = storage.RepeatNotConfirmedError
+	WorkflowConflictError   = storage.WorkflowConflictError
+	InvalidNameError        = storage.InvalidNameError
 )
 
 var (

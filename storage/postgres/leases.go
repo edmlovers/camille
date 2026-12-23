@@ -18,6 +18,9 @@ func lockCandidates(ctx context.Context, tx pgx.Tx, sql string, args ...any) ([]
 }
 
 func (s *Store) ClaimExecutions(ctx context.Context, leaseOwner string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error) {
+	if err := storage.ValidateClaim(leaseOwner, queue, workflowNames); err != nil {
+		return nil, describe("claim executions", err)
+	}
 	if queue == "" {
 		queue = storage.DefaultQueue
 	}
@@ -64,6 +67,9 @@ func (s *Store) ClaimExecutions(ctx context.Context, leaseOwner string, queue st
 }
 
 func (s *Store) RecoverExpired(ctx context.Context, queue string, limit int) (int, error) {
+	if err := storage.ValidateName(storage.NameQueue, queue); err != nil {
+		return 0, describe("recover expired leases", err)
+	}
 	if queue == "" {
 		queue = storage.DefaultQueue
 	}
@@ -108,6 +114,9 @@ func (s *Store) RecoverExpired(ctx context.Context, queue string, limit int) (in
 }
 
 func (s *Store) RenewLease(ctx context.Context, execID string, leaseToken int64, leaseTTL time.Duration) error {
+	if err := storage.ValidateName(storage.NameExecutionID, execID); err != nil {
+		return describe("renew lease", err)
+	}
 	renewed, err := s.renewUncontendedLease(ctx, execID, leaseToken, leaseTTL)
 	if err != nil {
 		return describe("renew lease", err)

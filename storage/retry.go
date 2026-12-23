@@ -47,14 +47,14 @@ func (ev JournalEvent) ConfirmedStart() int64 {
 	return confirmation.ConfirmedStart
 }
 
-func (r RetryRequest) Validate() error {
+func (r RetryRequest) Validate(execID string) error {
 	if r.ID == "" {
 		return fmt.Errorf("%w: a retry ID is required", ErrInvalidTransition)
 	}
 	if r.ConfirmedStart < 0 {
 		return fmt.Errorf("%w: a confirmed start must be a journal sequence, got %d", ErrInvalidTransition, r.ConfirmedStart)
 	}
-	return nil
+	return validateNames(callerName{NameExecutionID, execID}, callerName{NameRetryID, r.ID})
 }
 
 func (r RetryRequest) Resolve(execID string, status ExecutionStatus, journal []JournalEvent, now time.Time) (marker JournalEvent, alreadyApplied bool, err error) {

@@ -166,3 +166,56 @@ func TestClientDoesNotRetryDefiniteAnswers(t *testing.T) {
 		}
 	})
 }
+
+func TestStartUnderAnIdentityOfAnotherWorkflowIsRejected(t *testing.T) {
+	for name, identity := range map[string]sdk.StartOption{"IdempotencyKey": sdk.WithIdempotencyKey("order-1"), "ExecutionID": sdk.WithExecutionID("order-1")} {
+		t.Run(name, func(t *testing.T) {
+			withFaultyClient(t, func(t *testing.T, faults *storagetest.FaultyStore, _ storage.Store, client *sdk.Client) {
+				ctx := context.Background()
+				faults.DropResponse(storagetest.Target{Method: storagetest.MethodCreateExecution, Times: 1})
+				first, err := sdk.Start(ctx, client, greeting, struct{}{}, identity)
+				if err != nil {
+					t.Fatalf("expected the resent start to succeed, got %v", err)
+				}
+				farewell := sdk.NewWorkflow("farewell", func(*sdk.Context, struct{}) (string, error) { return "bye", nil })
+				_, err = sdk.Start(ctx, client, farewell, struct{}{}, identity)
+				var conflict *sdk.WorkflowConflictError
+				if !errors.As(err, &conflict) || conflict.ExistingWorkflow != "greeting" || conflict.RequestedWorkflow != "farewell" || conflict.ExecutionID != first.ID || !errors.Is(err, storage.ErrPermanent) {
+					t.Fatalf("expected a conflict naming both workflows, got %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestClientRejectsInvalidNamesWithoutCallingStorage(t *testing.T) {
+	ctx := context.Background()
+	start := func(name string, opts ...sdk.StartOption) func(*sdk.Client) error {
+		return func(client *sdk.Client) error {
+			_, err := sdk.Start(ctx, client, sdk.NewWorkflow(name, func(*sdk.Context, struct{}) (string, error) { return "", nil }), struct{}{}, opts...)
+			return err
+		}
+	}
+	const bad = "Nguy\xe1\xbb"
+	for name, call := range map[string]func(*sdk.Client) error{
+		"WorkflowName":      start(bad),
+		"ExecutionID":       start("wf", sdk.WithExecutionID(bad)),
+		"IdempotencyKey":    start("wf", sdk.WithIdempotencyKey(bad)),
+		"Queue":             start("wf", sdk.WithQueue(bad)),
+		"SignalID":          func(client *sdk.Client) error { return sdk.Signal(ctx, client, "exec", bad, "go", 1) },
+		"SignalName":        func(client *sdk.Client) error { return sdk.Signal(ctx, client, "exec", "s", bad, 1) },
+		"SignaledExecution": func(client *sdk.Client) error { return sdk.Signal(ctx, client, bad, "s", "go", 1) },
+		"RetryID":           func(client *sdk.Client) error { return client.Retry(ctx, "exec", sdk.WithRetryID(bad)) },
+		"RetriedExecution":  func(client *sdk.Client) error { return client.Retry(ctx, bad) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			withFaultyClient(t, func(t *testing.T, faults *storagetest.FaultyStore, _ storage.Store, client *sdk.Client) {
+				faults.StartOutage()
+				var invalid *sdk.InvalidNameError
+				if err := call(client); !errors.As(err, &invalid) || invalid.Name != bad {
+					t.Fatalf("expected an InvalidNameError during an outage, got %v", err)
+				}
+			})
+		})
+	}
+}

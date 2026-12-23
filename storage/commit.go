@@ -32,7 +32,18 @@ func (r CommitTurnRequest) Validate() error {
 	if r.CountAttempt && len(r.Events) > 0 {
 		return fmt.Errorf("%w: a commit with journal events is progress and cannot count an attempt", ErrInvalidTransition)
 	}
-	return nil
+	return r.validateNames()
+}
+
+func (r CommitTurnRequest) validateNames() error {
+	names := []callerName{{NameExecutionID, r.ExecutionID}, {NameCommitID, r.CommitID}, {NameSignal, r.WaitingSignal}}
+	if r.ConsumeSignal != nil {
+		names = append(names, callerName{NameSignalID, r.ConsumeSignal.ID})
+	}
+	for _, ev := range r.Events {
+		names = append(names, callerName{NameStepKey, ev.StepKey})
+	}
+	return validateNames(names...)
 }
 
 type CommitResolution struct {

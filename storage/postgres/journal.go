@@ -77,6 +77,9 @@ func appendJournalEvents(ctx context.Context, tx pgx.Tx, execID string, events [
 }
 
 func (s *Store) LoadJournal(ctx context.Context, execID string) ([]storage.JournalEvent, error) {
+	if err := storage.ValidateName(storage.NameExecutionID, execID); err != nil {
+		return nil, describe("load journal", err)
+	}
 	events, err := s.loadJournal(ctx, execID)
 	return events, describe("load journal", err)
 }

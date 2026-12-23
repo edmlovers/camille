@@ -54,6 +54,45 @@ func runIdentityCases(t *testing.T, newStore Factory, baseTime time.Time) {
 		}
 	})
 
+	t.Run("IdentityBelongsToOneWorkflow", func(t *testing.T) {
+		for name, identity := range map[string]storage.Execution{"IdempotencyKey": {IdempotencyKey: "order-1"}, "ExecutionID": {ID: "order-1"}} {
+			t.Run(name, func(t *testing.T) {
+				store := newStore(t, NewManualClock(baseTime))
+				start := func(workflow string, input string) (storage.Execution, bool, error) {
+					exec := identity
+					exec.WorkflowName, exec.Input = workflow, []byte(input)
+					return store.CreateExecution(ctx, exec)
+				}
+				charge, created, err := start("charge", "1")
+				if err != nil || !created {
+					t.Fatalf("CreateExecution: created=%v err=%v", created, err)
+				}
+				want := storage.WorkflowConflictError{ExecutionID: charge.ID, IdempotencyKey: identity.IdempotencyKey, ExistingWorkflow: "charge", RequestedWorkflow: "ship"}
+				for _, status := range []storage.ExecutionStatus{storage.StatusPending, storage.StatusCompleted} {
+					var conflict *storage.WorkflowConflictError
+					got, created, err := start("ship", "1")
+					if created || got.ID != "" || !errors.As(err, &conflict) || *conflict != want || !errors.Is(err, storage.ErrPermanent) || storage.IsTransient(err) {
+						t.Fatalf("expected %+v for a %s execution, got %+v created=%v err=%v", want, status, got, created, err)
+					}
+					for _, input := range []string{"1", "2"} {
+						if again, created, err := start("charge", input); err != nil || created || again.ID != charge.ID || string(again.Input) != "1" {
+							t.Fatalf("expected the resent start to return the execution, got %+v created=%v err=%v", again, created, err)
+						}
+					}
+					if status == storage.StatusPending {
+						claimed, err := store.ClaimExecutions(ctx, "w1", storage.DefaultQueue, []string{"charge"}, testLeaseTTL, 1)
+						if err != nil || len(claimed) != 1 {
+							t.Fatalf("ClaimExecutions: %+v err=%v", claimed, err)
+						}
+						done := releaseRequest(claimed[0].Execution, "done")
+						done.NewStatus = storage.StatusCompleted
+						mustCommit(t, store, done)
+					}
+				}
+			})
+		}
+	})
+
 	t.Run("ConcurrentCreateSameKeyCreatesOne", func(t *testing.T) {
 		store := newStore(t, NewManualClock(baseTime))
 		const callers = 16

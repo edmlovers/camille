@@ -92,6 +92,9 @@ func (s *Store) CreateExecution(ctx context.Context, exec storage.Execution) (st
 	defer s.mu.Unlock()
 
 	if existing, ok := s.executions[exec.ID]; ok {
+		if err := exec.RequireSameWorkflow(*existing); err != nil {
+			return storage.Execution{}, false, err
+		}
 		return cloneExecution(existing), false, nil
 	}
 
@@ -155,6 +158,9 @@ func (s *Store) ClaimExecutions(ctx context.Context, leaseOwner string, queue st
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := storage.ValidateClaim(leaseOwner, queue, workflowNames); err != nil {
+		return nil, err
+	}
 	if queue == "" {
 		queue = storage.DefaultQueue
 	}
@@ -195,6 +201,9 @@ func (s *Store) ClaimExecutions(ctx context.Context, leaseOwner string, queue st
 
 func (s *Store) RecoverExpired(ctx context.Context, queue string, limit int) (int, error) {
 	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := storage.ValidateName(storage.NameQueue, queue); err != nil {
 		return 0, err
 	}
 	if queue == "" {
@@ -238,6 +247,9 @@ func (s *Store) RecoverExpired(ctx context.Context, queue string, limit int) (in
 
 func (s *Store) RenewLease(ctx context.Context, execID string, leaseToken int64, leaseTTL time.Duration) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := storage.ValidateName(storage.NameExecutionID, execID); err != nil {
 		return err
 	}
 
@@ -339,8 +351,8 @@ func (s *Store) DeliverSignal(ctx context.Context, execID string, sig storage.Si
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if sig.ID == "" || sig.Name == "" {
-		return fmt.Errorf("%w: signal ID and Name are required", storage.ErrInvalidTransition)
+	if err := sig.Validate(execID); err != nil {
+		return err
 	}
 
 	s.mu.Lock()
@@ -385,6 +397,9 @@ func (s *Store) ListUnconsumedSignals(ctx context.Context, execID string, name s
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if err := storage.ValidateSignalQuery(execID, name); err != nil {
+		return nil, err
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -404,6 +419,9 @@ func (s *Store) ListUnconsumedSignals(ctx context.Context, execID string, name s
 
 func (s *Store) CancelExecution(ctx context.Context, execID string) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := storage.ValidateName(storage.NameExecutionID, execID); err != nil {
 		return err
 	}
 
@@ -434,7 +452,7 @@ func (s *Store) RetryExecution(ctx context.Context, execID string, retry storage
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := retry.Validate(); err != nil {
+	if err := retry.Validate(execID); err != nil {
 		return err
 	}
 
@@ -469,6 +487,9 @@ func (s *Store) GetExecution(ctx context.Context, execID string) (storage.Execut
 	if err := ctx.Err(); err != nil {
 		return storage.Execution{}, err
 	}
+	if err := storage.ValidateName(storage.NameExecutionID, execID); err != nil {
+		return storage.Execution{}, err
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -482,6 +503,9 @@ func (s *Store) GetExecution(ctx context.Context, execID string) (storage.Execut
 
 func (s *Store) LoadJournal(ctx context.Context, execID string) ([]storage.JournalEvent, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := storage.ValidateName(storage.NameExecutionID, execID); err != nil {
 		return nil, err
 	}
 
@@ -502,6 +526,9 @@ func (s *Store) LoadJournal(ctx context.Context, execID string) ([]storage.Journ
 
 func (s *Store) ListExecutions(ctx context.Context, filter storage.ListExecutionsFilter) ([]storage.Execution, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := filter.Validate(); err != nil {
 		return nil, err
 	}
 

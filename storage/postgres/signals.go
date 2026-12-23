@@ -51,8 +51,8 @@ func consumeSignal(ctx context.Context, tx pgx.Tx, execID string, consumption st
 }
 
 func (s *Store) DeliverSignal(ctx context.Context, execID string, sig storage.Signal) error {
-	if sig.ID == "" || sig.Name == "" {
-		return describe("deliver signal", fmt.Errorf("%w: signal ID and Name are required", storage.ErrInvalidTransition))
+	if err := sig.Validate(execID); err != nil {
+		return describe("deliver signal", err)
 	}
 	if err := checkPayloadSize(sig.Payload); err != nil {
 		return describe("deliver signal", err)
@@ -94,6 +94,9 @@ func (s *Store) DeliverSignal(ctx context.Context, execID string, sig storage.Si
 }
 
 func (s *Store) ListUnconsumedSignals(ctx context.Context, execID string, name string) ([]storage.Signal, error) {
+	if err := storage.ValidateSignalQuery(execID, name); err != nil {
+		return nil, describe("list unconsumed signals", err)
+	}
 	signals, err := s.listUnconsumedSignals(ctx, execID, name)
 	return signals, describe("list unconsumed signals", err)
 }

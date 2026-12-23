@@ -32,5 +32,42 @@ func (e Execution) WithResolvedIdentity() (Execution, error) {
 	case e.ID == "":
 		return Execution{}, fmt.Errorf("%w: an execution ID or an idempotency key is required", ErrInvalidTransition)
 	}
+	if err := validateNames(
+		callerName{NameExecutionID, e.ID},
+		callerName{NameIdempotencyKey, e.IdempotencyKey},
+		callerName{NameQueue, e.Queue},
+		callerName{NameWorkflow, e.WorkflowName},
+	); err != nil {
+		return Execution{}, err
+	}
 	return e, nil
 }
+
+func (e Execution) RequireSameWorkflow(existing Execution) error {
+	if existing.WorkflowName == e.WorkflowName {
+		return nil
+	}
+	return &WorkflowConflictError{
+		ExecutionID:       existing.ID,
+		IdempotencyKey:    existing.IdempotencyKey,
+		ExistingWorkflow:  existing.WorkflowName,
+		RequestedWorkflow: e.WorkflowName,
+	}
+}
+
+type WorkflowConflictError struct {
+	ExecutionID       string
+	IdempotencyKey    string
+	ExistingWorkflow  string
+	RequestedWorkflow string
+}
+
+func (e *WorkflowConflictError) Error() string {
+	identity := fmt.Sprintf("execution ID %q", e.ExecutionID)
+	if e.IdempotencyKey != "" {
+		identity = fmt.Sprintf("idempotency key %q", e.IdempotencyKey)
+	}
+	return fmt.Sprintf("storage: cannot start workflow %q: %s already belongs to an execution of workflow %q", e.RequestedWorkflow, identity, e.ExistingWorkflow)
+}
+
+func (e *WorkflowConflictError) Unwrap() error { return ErrPermanent }

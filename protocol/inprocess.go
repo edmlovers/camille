@@ -62,19 +62,23 @@ func (t *InProcessTransport) StartExecution(ctx context.Context, req StartExecut
 		maxAttempts = 5
 	}
 
+	requested := storage.Execution{
+		ID:             id,
+		WorkflowName:   req.WorkflowName,
+		Queue:          queue,
+		IdempotencyKey: req.IdempotencyKey,
+		Status:         storage.StatusPending,
+		MaxAttempts:    maxAttempts,
+		Input:          req.Input,
+	}
+	if _, err := requested.WithResolvedIdentity(); err != nil {
+		return storage.Execution{}, false, err
+	}
 	var exec storage.Execution
 	var created bool
 	err := retryBriefly(ctx, func(ctx context.Context) error {
 		var err error
-		exec, created, err = t.store.CreateExecution(ctx, storage.Execution{
-			ID:             id,
-			WorkflowName:   req.WorkflowName,
-			Queue:          queue,
-			IdempotencyKey: req.IdempotencyKey,
-			Status:         storage.StatusPending,
-			MaxAttempts:    maxAttempts,
-			Input:          req.Input,
-		})
+		exec, created, err = t.store.CreateExecution(ctx, requested)
 		return err
 	})
 	if err != nil {
@@ -107,6 +111,9 @@ func (t *InProcessTransport) DeliverSignal(ctx context.Context, execID string, s
 	if sig.ID == "" {
 		sig.ID = generateID()
 	}
+	if err := sig.Validate(execID); err != nil {
+		return err
+	}
 	err := retryBriefly(ctx, func(ctx context.Context) error {
 		return t.store.DeliverSignal(ctx, execID, sig)
 	})
@@ -128,6 +135,9 @@ func (t *InProcessTransport) CancelExecution(ctx context.Context, execID string)
 func (t *InProcessTransport) RetryExecution(ctx context.Context, execID string, retry storage.RetryRequest) error {
 	if retry.ID == "" {
 		retry.ID = generateID()
+	}
+	if err := retry.Validate(execID); err != nil {
+		return err
 	}
 	err := retryBriefly(ctx, func(ctx context.Context) error {
 		return t.store.RetryExecution(ctx, execID, retry)
