@@ -159,6 +159,27 @@ func droppedCommitResponsesRepeatNothing(w *world) {
 	}
 }
 
+func signalDuringParkingIsNotLost(w *world) {
+	wf := sdk.NewWorkflow("parking", func(ctx *sdk.Context, _ struct{}) (string, error) {
+		return sdk.WaitForEvent[string](ctx, "approval")
+	})
+	worker := w.worker("only")
+	sdk.Register(worker.engine, wf)
+	parking := worker.faults.Hold(storagetest.Target{Method: storagetest.MethodCommitTurn, Times: 1})
+	worker.start()
+	handle := startAs(w, wf, "parking-1", struct{}{})
+	w.awaitInjected(parking, storagetest.MethodCommitTurn, handle.ID, 1)
+	if err := sdk.Signal(context.Background(), w.client(), handle.ID, "sig-1", "approval", "alice"); err != nil {
+		w.t.Fatalf("Signal: %v", err)
+	}
+	parking.Release()
+
+	if exec := w.awaitStatus(handle.ID, storage.StatusCompleted); string(exec.Output) != `"alice"` {
+		w.t.Fatalf("unexpected output %s", exec.Output)
+	}
+	w.expectJournal(handle.ID, storage.EventWaitSignal, storage.EventSignalReceived)
+}
+
 func (w *world) oneStep(name string, calls *atomic.Int32) sdk.WorkflowDef[struct{}, string] {
 	return sdk.NewWorkflow(name, func(ctx *sdk.Context, _ struct{}) (string, error) {
 		return sdk.Step(ctx, "work", func(context.Context) (string, error) {

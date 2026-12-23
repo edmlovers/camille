@@ -188,10 +188,13 @@ func (w *world) expectJournal(execID string, want ...storage.EventType) []storag
 	return journal
 }
 
+func (w *world) client() *sdk.Client {
+	return sdk.NewClientFromEngine(engine.NewEmbedded(w.store, engine.Config{}))
+}
+
 func startAs[In, Out any](w *world, wf sdk.WorkflowDef[In, Out], execID string, input In, opts ...sdk.StartOption) sdk.ExecutionHandle[Out] {
 	w.t.Helper()
-	client := sdk.NewClientFromEngine(engine.NewEmbedded(w.store, engine.Config{}))
-	handle, err := sdk.Start(context.Background(), client, wf, input, append(opts, sdk.WithExecutionID(execID))...)
+	handle, err := sdk.Start(context.Background(), w.client(), wf, input, append(opts, sdk.WithExecutionID(execID))...)
 	if err != nil {
 		w.t.Fatalf("Start(%s): %v", execID, err)
 	}

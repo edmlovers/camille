@@ -9,6 +9,7 @@ func Run(t *testing.T, backend Backend) {
 	backend.run(t, "NextStepWaitsForAcknowledgedCheckpoint", nextStepWaitsForAcknowledgedCheckpoint)
 	backend.run(t, "TransientErrorsNeverFailExecution", transientErrorsNeverFailExecution)
 	backend.run(t, "DroppedCommitResponsesRepeatNothing", droppedCommitResponsesRepeatNothing)
+	backend.run(t, "SignalDuringParkingIsNotLost", signalDuringParkingIsNotLost)
 	backend.run(t, "PermanentErrorFailsExecutionAndFreesSlot", permanentErrorFailsExecutionAndFreesSlot)
 	backend.run(t, "UnrecordableFailureFreesSlot", unrecordableFailureFreesSlot)
 	backend.run(t, "UnstorableErrorTextIsSanitized", unstorableErrorTextIsSanitized)
