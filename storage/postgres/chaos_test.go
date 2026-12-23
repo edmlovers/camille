@@ -267,6 +267,39 @@ func TestConnectionTerminatedDuringCommitRepeatsNothing(t *testing.T) {
 	}
 }
 
+func TestResponsesLostAfterCommitRepeatNothing(t *testing.T) {
+	runChaosInParallel(t)
+	const steps = 20
+	observer := postgrestest.NewPool(t)
+	recorded := postgrestest.NewStoreOn(t, observer, storage.RealClock{})
+	cut := &commitFault{reachesStore: true}
+	var calls atomic.Int32
+	wf := sdk.NewWorkflow("unanswered", func(ctx *sdk.Context, _ struct{}) (int, error) {
+		for i := range steps {
+			if _, err := sdk.Step(ctx, fmt.Sprint("step-", i), func(context.Context) (int32, error) {
+				cut.armed.Store(true)
+				return calls.Add(1), nil
+			}); err != nil {
+				return 0, err
+			}
+		}
+		return steps, nil
+	})
+	store := postgres.New(openPoolLike(t, observer, cut.intercept))
+	_, shutdown := startChaosWorker(t, "only", store, func(eng *engine.Engine) { sdk.Register(eng, wf) })
+	mustCreate(t, recorded, storage.Execution{ID: "exec", WorkflowName: wf.Name(), MaxAttempts: 5})
+	awaitCondition(t, "the workflow to finish", func() bool { return mustGet(t, recorded, "exec").Status.IsTerminal() })
+	shutdown()
+
+	if exec := mustGet(t, recorded, "exec"); exec.Status != storage.StatusCompleted || exec.LeaseToken != 1 || calls.Load() != steps {
+		t.Fatalf("expected each step once under the first lease, got %d calls and %+v", calls.Load(), exec)
+	}
+	if lost := cut.triggered.Load(); lost < steps/4 {
+		t.Fatalf("expected at least %d lost responses, got %d", steps/4, lost)
+	}
+	expectConsistentDatabase(t, observer)
+}
+
 type connectionKiller struct {
 	observer    *pgxpool.Pool
 	application string
@@ -311,7 +344,7 @@ func (k *connectionKiller) run(ctx context.Context) error {
 
 func (k *connectionKiller) hasKilledEnough() bool {
 	return k.terminated.Load() >= 40 && k.inTransaction.Load() >= 5 &&
-		!slices.ContainsFunc(k.cuts, func(cut *commitFault) bool { return !cut.triggered.Load() })
+		!slices.ContainsFunc(k.cuts, func(cut *commitFault) bool { return cut.triggered.Load() == 0 })
 }
 
 type fleet struct {

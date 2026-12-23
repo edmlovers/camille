@@ -99,7 +99,7 @@ var errConnectionLost = errors.New("connection lost")
 
 type commitFault struct {
 	armed        atomic.Bool
-	triggered    atomic.Bool
+	triggered    atomic.Int32
 	reachesStore bool
 }
 
@@ -113,7 +113,7 @@ func (c faultyConn) Write(message []byte) (int, error) {
 	if !bytes.Equal(message, []byte("Q\x00\x00\x00\x0bcommit\x00")) || !c.fault.armed.CompareAndSwap(true, false) {
 		return c.Conn.Write(message)
 	}
-	c.fault.triggered.Store(true)
+	c.fault.triggered.Add(1)
 	c.interrupted.Store(true)
 	if c.fault.reachesStore {
 		return c.Conn.Write(message)
@@ -185,7 +185,7 @@ func TestResendAfterConnectionLostDuringCommit(t *testing.T) {
 			request := tc.request(held)
 			_, err := store.CommitTurn(ctx, request)
 			expectTransient(t, err)
-			if !fault.triggered.Load() {
+			if fault.triggered.Load() == 0 {
 				t.Fatalf("expected the COMMIT to be interrupted, got %v", err)
 			}
 			afterLoss := mustGet(t, observer, "exec")
