@@ -341,7 +341,7 @@ v0.1.0-beta.1 is the first public beta.
 - PostgreSQL is the supported store.
 - The Go API may change between v0.x releases. [CHANGELOG.md](./CHANGELOG.md) lists the changes and the compatibility promise.
 - Not proven yet: a 24-hour soak test, meaning a long run under load that looks for slow leaks, and long use in a real service.
-- For PostgreSQL with replicas and failover, see [docs/postgres-ha.md](./docs/postgres-ha.md).
+- For PostgreSQL with replicas and failover, follow [docs/postgres-ha.md](./docs/postgres-ha.md). Replication must be synchronous, otherwise a failover can lose saved results. [The test results](./docs/evidence/postgres-failover.md) list what was tested and what was not.
 
 The design, the guarantees and the roadmap are in [ARCHITECTURE.md](./ARCHITECTURE.md).
 

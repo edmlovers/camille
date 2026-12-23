@@ -17,6 +17,7 @@ The first public beta.
 - Start with an Idempotency Key, Signal, Cancel and Retry.
 - Workers that share a Queue, recover Executions from crashed workers and shut down gracefully.
 - A PostgreSQL store with embedded migrations. This is the supported store.
+- Tested failover to a synchronous PostgreSQL replica. See `docs/postgres-ha.md` for the supported settings and `docs/evidence/postgres-failover.md` for the results.
 - An in-memory store for tests, and `durabletest` with a virtual clock and journal replay.
 - An example order service in `examples/orders`.
 
