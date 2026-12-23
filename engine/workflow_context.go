@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -41,6 +40,7 @@ type WorkflowContext struct {
 	hooks      Hooks
 	limits     Limits
 	replayOnly bool
+	versions   map[string]decidedVersion
 	guard      *primitiveGuard
 }
 
@@ -350,47 +350,4 @@ func (w *WorkflowContext) waitForEvent(signalName string, timeout *time.Duration
 		wakeupAt:      waiting.WakeupAt,
 		waitingSignal: signalName,
 	})
-}
-
-func (w *WorkflowContext) Version(changeID string, minSupported, maxSupported int) (version int) {
-	w.perform(fmt.Sprintf("Version %q", changeID), func() { version = w.version(changeID, minSupported, maxSupported) })
-	return version
-}
-
-func (w *WorkflowContext) version(changeID string, minSupported, maxSupported int) int {
-	if changeID == "" || minSupported > maxSupported {
-		panic(abortDeterminism{err: &DeterminismError{
-			ExecutionID: w.exec.ID,
-			Seq:         w.nextSeq(),
-			ActualType:  storage.EventVersionMarker,
-			ActualKey:   changeID,
-			Detail:      fmt.Sprintf("invalid version range [%d, %d]", minSupported, maxSupported),
-		}})
-	}
-	w.requireValidName(storage.NameChangeID, changeID)
-
-	if ev, found := w.recordedEvent(); found {
-		if ev.Type != storage.EventVersionMarker || ev.StepKey != changeID {
-			w.abortMismatch(ev, storage.EventVersionMarker, changeID, "")
-		}
-		var recorded int
-		if err := json.Unmarshal(ev.Payload, &recorded); err != nil {
-			w.abortMismatch(ev, storage.EventVersionMarker, changeID, fmt.Sprintf("corrupt version payload: %v", err))
-		}
-		if recorded < minSupported || recorded > maxSupported {
-			w.abortMismatch(ev, storage.EventVersionMarker, changeID, fmt.Sprintf("recorded version %d outside supported range [%d, %d]", recorded, minSupported, maxSupported))
-		}
-		w.cursor++
-		return recorded
-	}
-
-	if w.replayOnly {
-		panic(suspendReplayDone{})
-	}
-	w.requireJournalRoom(fmt.Sprintf("version %q", changeID), 1)
-
-	chosen := w.newEvent(storage.EventVersionMarker, changeID)
-	chosen.Payload, _ = json.Marshal(maxSupported)
-	w.record(chosen)
-	return maxSupported
 }
