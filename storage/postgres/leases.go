@@ -17,7 +17,7 @@ func lockCandidates(ctx context.Context, tx pgx.Tx, sql string, args ...any) ([]
 	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
-func (s *Store) ClaimExecutions(ctx context.Context, workerID string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error) {
+func (s *Store) ClaimExecutions(ctx context.Context, leaseOwner string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error) {
 	if queue == "" {
 		queue = storage.DefaultQueue
 	}
@@ -47,7 +47,7 @@ func (s *Store) ClaimExecutions(ctx context.Context, workerID string, queue stri
 				RETURNING `+executionColumns+`
 			)
 			SELECT `+executionColumns+` FROM claimed ORDER BY created_at, id`,
-			ready, workerID, toStoredTime(now.Add(leaseTTL)), now)
+			ready, leaseOwner, toStoredTime(now.Add(leaseTTL)), now)
 		if err != nil {
 			return err
 		}

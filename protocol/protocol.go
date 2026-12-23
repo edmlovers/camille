@@ -9,7 +9,7 @@ import (
 
 type EngineProtocol interface {
 	StartExecution(ctx context.Context, req StartExecutionRequest) (storage.Execution, bool, error)
-	ClaimExecutions(ctx context.Context, workerID string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error)
+	ClaimExecutions(ctx context.Context, leaseOwner string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error)
 	RecoverExpired(ctx context.Context, queue string, limit int) (int, error)
 	RenewLease(ctx context.Context, execID string, leaseToken int64, leaseTTL time.Duration) error
 	CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (storage.CommitTurnResult, error)

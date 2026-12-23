@@ -398,9 +398,9 @@ func (s *FaultyStore) CreateExecution(ctx context.Context, exec storage.Executio
 	return result.stored, result.created, err
 }
 
-func (s *FaultyStore) ClaimExecutions(ctx context.Context, workerID string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error) {
+func (s *FaultyStore) ClaimExecutions(ctx context.Context, leaseOwner string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error) {
 	return invoke(ctx, s, storeCall{method: MethodClaimExecutions}, func() ([]storage.ClaimedExecution, error) {
-		return s.inner.ClaimExecutions(ctx, workerID, queue, workflowNames, leaseTTL, limit)
+		return s.inner.ClaimExecutions(ctx, leaseOwner, queue, workflowNames, leaseTTL, limit)
 	})
 }
 

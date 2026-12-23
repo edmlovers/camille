@@ -87,8 +87,8 @@ func (t *InProcessTransport) StartExecution(ctx context.Context, req StartExecut
 	return exec, created, nil
 }
 
-func (t *InProcessTransport) ClaimExecutions(ctx context.Context, workerID string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error) {
-	return t.store.ClaimExecutions(ctx, workerID, queue, workflowNames, leaseTTL, limit)
+func (t *InProcessTransport) ClaimExecutions(ctx context.Context, leaseOwner string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error) {
+	return t.store.ClaimExecutions(ctx, leaseOwner, queue, workflowNames, leaseTTL, limit)
 }
 
 func (t *InProcessTransport) RecoverExpired(ctx context.Context, queue string, limit int) (int, error) {

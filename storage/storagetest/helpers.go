@@ -27,11 +27,11 @@ func createExecution(t *testing.T, store storage.Store, exec storage.Execution) 
 	return stored
 }
 
-func claimOne(t *testing.T, store storage.Store, workerID string) storage.Execution {
+func claimOne(t *testing.T, store storage.Store, leaseOwner string) storage.Execution {
 	t.Helper()
-	claimed, err := store.ClaimExecutions(context.Background(), workerID, storage.DefaultQueue, []string{testWorkflow}, testLeaseTTL, 1)
+	claimed, err := store.ClaimExecutions(context.Background(), leaseOwner, storage.DefaultQueue, []string{testWorkflow}, testLeaseTTL, 1)
 	if err != nil || len(claimed) != 1 {
-		t.Fatalf("expected %s to claim 1 execution, got %d err=%v", workerID, len(claimed), err)
+		t.Fatalf("expected %s to claim 1 execution, got %d err=%v", leaseOwner, len(claimed), err)
 	}
 	return claimed[0].Execution
 }

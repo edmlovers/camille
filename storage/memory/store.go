@@ -151,7 +151,7 @@ func attemptsExhausted(exec *storage.Execution) bool {
 	return exec.MaxAttempts > 0 && exec.Attempt >= exec.MaxAttempts
 }
 
-func (s *Store) ClaimExecutions(ctx context.Context, workerID string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error) {
+func (s *Store) ClaimExecutions(ctx context.Context, leaseOwner string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -177,7 +177,7 @@ func (s *Store) ClaimExecutions(ctx context.Context, workerID string, queue stri
 
 		expires := now.Add(leaseTTL)
 		exec.Status = storage.StatusRunning
-		exec.LeaseOwner = workerID
+		exec.LeaseOwner = leaseOwner
 		exec.LeaseToken++
 		exec.LeaseExpiresAt = &expires
 		exec.WakeupAt = nil

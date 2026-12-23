@@ -146,7 +146,7 @@ Core entities:
 
 Core methods:
 - `CreateExecution(ctx, exec) (stored Execution, created bool, err error)`: create-if-absent on the execution ID
-- `ClaimExecutions(ctx, workerID, queue, workflowNames, leaseTTL, limit) ([]ClaimedExecution, error)`: ready executions of registered workflows only
+- `ClaimExecutions(ctx, leaseOwner, queue, workflowNames, leaseTTL, limit) ([]ClaimedExecution, error)`: ready executions of registered workflows only
 - `RecoverExpired(ctx, queue, limit) (recovered int, err error)`: expired leases only
 - `RenewLease(ctx, execID, leaseToken, leaseTTL) error`
 - `CommitTurn(ctx, req CommitTurnRequest) (CommitTurnResult, error)`: idempotent per `CommitID`
