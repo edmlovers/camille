@@ -29,7 +29,7 @@ A step that records its start before it runs and runs again only if it returned 
 _Avoid_: Exactly-once step, non-retryable step
 
 **Retry**:
-An operator's request to resume a failed or canceled **Execution**, recorded once per retry ID as a marker **Journal Event** that makes a step failure directly before it run again.
+An operator's request to resume a failed or canceled **Execution**, recorded once per retry ID as a marker **Journal Event** that makes a step failure run again unless the workflow has moved past it.
 _Avoid_: Restart, replay, step attempt
 
 **Lease**:
@@ -49,5 +49,5 @@ A logical routing partition used to group **Execution**s and scope **Idempotency
 _Avoid_: Topic, channel, pool
 
 **Idempotency Key**:
-An optional caller-supplied key, unique within a **Queue**, that prevents duplicate **Execution** creation on retried triggers.
+An optional caller-supplied key, unique within a **Queue**, that prevents duplicate **Execution** creation on retried triggers and belongs to one workflow.
 _Avoid_: Deduplication key, request ID
