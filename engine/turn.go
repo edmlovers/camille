@@ -296,7 +296,7 @@ func (t *turn) run() (letGo bool) {
 	hooks.OnTurnStart(hookCtx, t.exec)
 	status, err := t.settle(t.play())
 	hooks.OnTurnEnd(hookCtx, t.exec, status, clock.Now().Sub(start), err)
-	return status != storage.StatusRunning || errors.Is(err, storage.ErrStaleLease)
+	return status != storage.StatusRunning || errors.Is(err, storage.ErrStaleLease) || errors.Is(err, storage.ErrNotFound)
 }
 
 func (w *worker) beginTurn(exec storage.Execution) *turn {

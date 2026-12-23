@@ -20,7 +20,7 @@ func (r *runner) run() {
 		turns.Go(func() {
 			defer func() { r.slots <- struct{}{} }()
 			if r.worker.beginTurn(exec).run() {
-				r.held.remove(exec.ID)
+				r.held.remove(exec)
 			}
 		})
 	}

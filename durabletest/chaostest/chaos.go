@@ -2,6 +2,8 @@ package chaostest
 
 import (
 	"testing"
+
+	"github.com/edmlovers/camille/sdk"
 )
 
 func Run(t *testing.T, backend Backend) {
@@ -21,6 +23,8 @@ func Run(t *testing.T, backend Backend) {
 	backend.run(t, "LiveWorkerKeepsLeaseAfterOutage", liveWorkerKeepsLeaseAfterOutage)
 	backend.run(t, "DroppedClaimResponsesCostNoAttempt", droppedClaimResponsesCostNoAttempt)
 	backend.run(t, "DroppedClaimDuringShutdownIsReleased", droppedClaimDuringShutdownIsReleased)
+	backend.run(t, "LateTurnEndKeepsNewerClaim", lateTurnEndKeepsNewerClaim())
+	backend.run(t, "SupersededTurnKeepsNewerClaimOfItsWorker", supersededTurnKeepsNewerClaimOfItsWorker)
 	backend.run(t, "CrashedWorkerIsRecoveredDespiteErrors", crashedWorkerIsRecoveredDespiteErrors)
 	backend.run(t, "PartitionedWorkerRecordsNothing", partitionedWorkerRecordsNothing)
 	backend.run(t, "SkewedClocksFenceSupersededWorker", skewedClocksFenceSupersededWorker)
@@ -49,6 +53,7 @@ func RunAtMostOnce(t *testing.T, backend Backend) {
 	backend.run(t, "AtMostOnceIsUnknownAfterShutdown", atMostOnceIsUnknownAfterShutdown)
 	backend.run(t, "AtMostOnceDoesNotRunWhenShutdownInterruptsItsStart", atMostOnceDoesNotRunWhenShutdownInterruptsItsStart)
 	backend.run(t, "AtMostOnceIsRepeatedOnlyWithConfirmation", atMostOnceIsRepeatedOnlyWithConfirmation)
+	backend.run(t, "AtMostOnceRunsOnceWhenAnEarlierTurnEndsLate", lateTurnEndKeepsNewerClaim(sdk.WithAtMostOnce()))
 
 	for _, seed := range []uint64{1, 2, 3, 5, 8, 13} {
 		atMostOnceSeededChaos(t, backend, seed)

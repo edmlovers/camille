@@ -20,10 +20,12 @@ func (h *heldLeases) add(exec storage.Execution) {
 	h.tokens[exec.ID] = exec.LeaseToken
 }
 
-func (h *heldLeases) remove(executionID string) {
+func (h *heldLeases) remove(exec storage.Execution) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	delete(h.tokens, executionID)
+	if h.tokens[exec.ID] == exec.LeaseToken {
+		delete(h.tokens, exec.ID)
+	}
 }
 
 func (h *heldLeases) contains(exec storage.Execution) bool {
