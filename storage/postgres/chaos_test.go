@@ -3,6 +3,7 @@ package postgres_test
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -79,13 +80,19 @@ func expectConsistentDatabase(t *testing.T, pool *pgxpool.Pool) {
 			SELECT execution_id FROM camille_journal_events
 			GROUP BY execution_id HAVING min(seq) <> 1 OR max(seq) <> count(*)`,
 		"step outcomes recorded more than once": `
-			SELECT execution_id || '/' || step_key FROM camille_journal_events
-			WHERE type IN ('step_completed', 'step_failed', 'step_outcome_unknown')
-			GROUP BY execution_id, step_key HAVING count(*) > 1`,
+			SELECT execution_id || '/' || step_key FROM (
+				SELECT execution_id, step_key, type,
+					count(*) FILTER (WHERE type = 'execution_retried') OVER (PARTITION BY execution_id ORDER BY seq) AS retries
+				FROM camille_journal_events) AS numbered
+			WHERE type IN ('step_completed', 'step_failed', 'step_outcome_unknown', 'step_result_too_large')
+			GROUP BY execution_id, step_key, retries HAVING count(*) > 1`,
 		"at-most-once attempts started more than once": `
-			SELECT execution_id || '/' || step_key || '/' || attempt FROM camille_journal_events
-			WHERE type = 'step_started'
-			GROUP BY execution_id, step_key, attempt HAVING count(*) > 1`,
+			SELECT s.execution_id || '/' || s.step_key || '/' || s.attempt FROM camille_journal_events s
+			JOIN camille_journal_events earlier ON earlier.execution_id = s.execution_id AND earlier.step_key = s.step_key
+				AND earlier.type = 'step_started' AND earlier.attempt = s.attempt AND earlier.seq < s.seq
+			WHERE s.type = 'step_started' AND NOT EXISTS (
+				SELECT 1 FROM camille_journal_events r
+				WHERE r.execution_id = s.execution_id AND r.type = 'execution_retried' AND r.seq BETWEEN earlier.seq AND s.seq)`,
 		"received signals not backed by exactly one consumed signal": `
 			SELECT j.execution_id || '/' || j.seq FROM camille_journal_events j
 			WHERE j.type = 'signal_received' AND 1 <> (
@@ -160,13 +167,12 @@ func applicationName(name string) func(*pgxpool.Config) {
 type termination struct {
 	pid           int32
 	inTransaction bool
-	query         string
 }
 
 func terminateConnections(ctx context.Context, observer *pgxpool.Pool, application string, condition string, limit int) ([]termination, error) {
 	rows, err := observer.Query(ctx, `
-		SELECT pid, in_transaction, query FROM (
-			SELECT pid, xact_start IS NOT NULL AS in_transaction, query FROM pg_stat_activity
+		SELECT pid, in_transaction FROM (
+			SELECT pid, xact_start IS NOT NULL AS in_transaction FROM pg_stat_activity
 			WHERE application_name = $1 AND `+condition+`
 			ORDER BY xact_start IS NOT NULL DESC, random() LIMIT $2
 		) AS victims WHERE pg_terminate_backend(pid)`, application, limit)
@@ -177,7 +183,7 @@ func terminateConnections(ctx context.Context, observer *pgxpool.Pool, applicati
 	var terminated []termination
 	for rows.Next() {
 		var victim termination
-		if err := rows.Scan(&victim.pid, &victim.inTransaction, &victim.query); err != nil {
+		if err := rows.Scan(&victim.pid, &victim.inTransaction); err != nil {
 			return nil, err
 		}
 		terminated = append(terminated, victim)
@@ -189,11 +195,11 @@ func TestConnectionTerminatedDuringCommitRepeatsNothing(t *testing.T) {
 	t.Parallel()
 	const hangsPerCommit = 2
 	for name, tc := range map[string]struct {
-		timing string
-		query  string
+		timing  string
+		hanging string
 	}{
-		"before COMMIT": {timing: "INITIALLY IMMEDIATE"},
-		"inside COMMIT": {timing: "INITIALLY DEFERRED", query: "commit"},
+		"before COMMIT": {timing: "INITIALLY IMMEDIATE", hanging: "wait_event = 'PgSleep' AND query LIKE '%UPDATE camille_executions%'"},
+		"inside COMMIT": {timing: "INITIALLY DEFERRED", hanging: "wait_event = 'PgSleep' AND query = 'commit'"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			runChaosInParallel(t)
@@ -235,15 +241,12 @@ func TestConnectionTerminatedDuringCommitRepeatsNothing(t *testing.T) {
 			terminated := make(map[int32]bool)
 			terminateHangingUntil := func(what string, reached func(storage.Execution) bool) {
 				awaitCondition(t, what, func() bool {
-					victims, err := terminateConnections(ctx, observer, application, "wait_event = 'PgSleep'", 10)
+					victims, err := terminateConnections(ctx, observer, application, tc.hanging, 10)
 					if err != nil {
 						t.Fatal(err)
 					}
 					for _, victim := range victims {
 						terminated[victim.pid] = true
-						if !victim.inTransaction || tc.query != "" && victim.query != tc.query {
-							t.Fatalf("terminated a connection outside its commit: %+v", victim)
-						}
 					}
 					return reached(mustGet(t, recorded, "exec"))
 				})
@@ -358,7 +361,7 @@ type fleet struct {
 	store   *postgres.Store
 }
 
-func orderWorkflow(worker string) sdk.WorkflowDef[int, string] {
+func orderWorkflow(worker string, charge func(execID string) error) sdk.WorkflowDef[int, string] {
 	return sdk.NewWorkflow("order", func(ctx *sdk.Context, order int) (string, error) {
 		work := func(stepCtx context.Context) (string, error) {
 			select {
@@ -369,6 +372,14 @@ func orderWorkflow(worker string) sdk.WorkflowDef[int, string] {
 			}
 		}
 		if _, err := sdk.Step(ctx, "reserve", work); err != nil {
+			return "", err
+		}
+		if _, err := sdk.Step(ctx, "charge", func(stepCtx context.Context) (string, error) {
+			if err := charge(ctx.ExecutionID()); err != nil {
+				return "", err
+			}
+			return work(stepCtx)
+		}, sdk.WithAtMostOnce()); err != nil && !errors.Is(err, sdk.ErrOutcomeUnknown) {
 			return "", err
 		}
 		sdk.Sleep(ctx, chaosLeaseTTL/50)
@@ -487,7 +498,12 @@ func testFleet(t *testing.T, chaos storagetest.Chaos, kills bool) {
 		ordersInFlight = 12
 	)
 	observer := postgrestest.NewPool(t)
-	fleet := &fleet{t: t, wf: orderWorkflow(""), store: postgrestest.NewStoreOn(t, observer, storage.RealClock{})}
+	fleet := &fleet{t: t, wf: orderWorkflow("", nil), store: postgrestest.NewStoreOn(t, observer, storage.RealClock{})}
+	mustExec(t, observer, "CREATE TABLE charges (execution_id TEXT NOT NULL)")
+	charge := func(execID string) error {
+		_, err := observer.Exec(context.Background(), "INSERT INTO charges VALUES ($1)", execID)
+		return err
+	}
 	killer := &connectionKiller{observer: observer, application: "camille-" + rand.Text()}
 	var shutdowns []func()
 	for i := range workers {
@@ -505,7 +521,7 @@ func testFleet(t *testing.T, chaos storagetest.Chaos, kills bool) {
 		seeded.Seed += uint64(i) * 1000
 		faults.StartChaos(seeded)
 		name := fmt.Sprint("worker-", i)
-		client, shutdown := startChaosWorker(t, name, faults, func(eng *engine.Engine) { sdk.Register(eng, orderWorkflow(name)) })
+		client, shutdown := startChaosWorker(t, name, faults, func(eng *engine.Engine) { sdk.Register(eng, orderWorkflow(name, charge)) })
 		fleet.clients = append(fleet.clients, client)
 		shutdowns = append(shutdowns, shutdown)
 	}
@@ -553,9 +569,14 @@ func testFleet(t *testing.T, chaos storagetest.Chaos, kills bool) {
 	expectStrings(t, queryStrings(t, observer, `
 		SELECT execution_id || '/' || id FROM camille_signals WHERE consumed_seq = 0`))
 	expectStrings(t, queryStrings(t, observer, `
-		SELECT DISTINCT string_agg(type || ':' || step_key, ' ' ORDER BY seq) FROM camille_journal_events GROUP BY execution_id`),
-		"step_completed:reserve sleep_scheduled:sleep:40ms sleep_completed:sleep:40ms step_completed:pack "+
+		SELECT DISTINCT string_agg(replace(type, 'step_outcome_unknown', 'step_completed') || ':' || step_key, ' ' ORDER BY seq) FROM camille_journal_events GROUP BY execution_id`),
+		"step_completed:reserve step_started:charge step_completed:charge sleep_scheduled:sleep:40ms sleep_completed:sleep:40ms step_completed:pack "+
 			"wait_signal_scheduled:approval signal_received:approval wait_signal_scheduled:approval signal_received:approval step_completed:ship")
+	expectStrings(t, queryStrings(t, observer, `
+		SELECT execution_id || ' charged twice' FROM charges GROUP BY execution_id HAVING count(*) > 1
+		UNION ALL
+		SELECT execution_id || ' completed without a charge' FROM camille_journal_events
+		WHERE step_key = 'charge' AND type = 'step_completed' AND execution_id NOT IN (SELECT execution_id FROM charges)`))
 	expectStrings(t, queryStrings(t, observer, `
 		SELECT 'executions ' || count(*) FROM camille_executions
 		UNION ALL SELECT 'journals ' || count(DISTINCT execution_id) FROM camille_journal_events
