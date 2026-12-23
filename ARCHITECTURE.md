@@ -155,9 +155,9 @@ A deferred `Step` is ordinary workflow code when the function returns a value, r
 - **Before any step has run in the turn**, the execution is released as a mismatch, since the next attempt repeats the call.
 - **After the turn has ended**, because the execution parked, finished, or lost its lease, the call is only refused and logged as an error. This is the remaining limit: a goroutine that outlives its turn can lose its work while the execution goes on and completes. The same happens if the worker crashes before it records the refusal. Wait inside the step for every goroutine that the step starts, and alert on that log message.
 
-**`Cancel` stops an execution, it does not undo it.** When `Cancel` returns nil, the store has accepted the request. For an execution that no worker holds, nothing more runs. For a running one:
+**`Cancel` stops an execution, it does not undo it.** When `Cancel` returns nil, the store has accepted the request. For an execution that is not running, nothing more starts. For a running one:
 
-- Every checkpoint tells the worker about the request, so no step starts after a checkpoint that was written once `Cancel` had returned. At most one more step can run: the one already running, or an ordinary step about to start whose preceding checkpoint, or claim, came before the request.
+- Every checkpoint tells the worker about the request, so no step starts after a checkpoint that was written once `Cancel` had returned. At most one more step can run: the one already running, or an ordinary step about to start whose preceding checkpoint, or claim, came before the request. This holds per worker: one that stalled just before a step and has since lost its lease can still run that step late, as described under "Expect side effects that the journal does not show".
 - An at-most-once step does not run if the request came before its start was recorded. The start is then followed by `step_retry_scheduled` with the reason that it never ran, and a plain retry runs that same attempt without confirmation.
 - The context of the running step is canceled at the next lease renewal (every `leaseTTL / 3`). A step that ignores that keeps running. If it still finishes, its outcome is recorded.
 - The execution then becomes `canceled`, also when the step that just finished was the last one. Completed steps stay recorded, and a manual retry continues after them.
@@ -192,8 +192,8 @@ A wait's deadline is a fixed time and keeps running while the execution is `fail
 ```go
 key := ctx.ExecutionID() + "/charge"
 if _, err := sdk.Step(ctx, "charge", chargeWith(key)); err != nil {
-	_, err = sdk.Step(ctx, "refund", refundByKey(key))
-	return "", err
+	_, refundErr := sdk.Step(ctx, "refund", refundByKey(key))
+	return "", errors.Join(err, refundErr)
 }
 ```
 
@@ -259,7 +259,7 @@ Contract rules every backend must follow:
 - **Commit outcome**: backends call `CommitTurnRequest.Resolve` with the current execution, whether an unconsumed signal named `WaitingSignal` exists besides the one this commit consumes, and the time, and write the execution it returns together with the events and the signal consumption. `Resolve` needs the status, version, lease, `Attempt`, `MaxAttempts`, `CancelRequested`, `LastCommitID`, `LastCommitStatus`, and `Error`; the fields it does not get, such as the input, must stay unchanged. The read, the decision, and the write must be atomic with respect to other changes of that execution.
 - **Commit status**: `CommitTurnResult.Status` is the status that the commit wrote, which can differ from the requested one. It is stored as `LastCommitStatus`, so a resend reports the same status even after the execution has moved on.
 - **Cancellation in commits**: a commit that keeps the lease returns `CancelRequested`, read under the same lock as the write. The engine starts no step after it. A resend reports the current value, so it can change from false to true. A commit that releases the lease reports a cancellation only as its status.
-- **Signal identity**: a signal ID belongs to one name and payload within its execution. Backends compare a resend with the stored signal through `Signal.RequireSame`, also when it was consumed or the execution has finished: the same signal succeeds, another one gets a permanent `*SignalConflictError`. Payloads are equal if their bytes are, or if both are JSON with the same content, so field order and spacing do not matter. A codec with another format must encode deterministically, otherwise a resend can be reported as a conflict.
+- **Signal identity**: a signal ID belongs to one name and payload within its execution. Backends compare a resend with the stored signal through `Signal.RequireSame`, also when it was consumed or the execution has finished: the same signal succeeds, another one gets a permanent `*SignalConflictError`. Payloads are equal if their bytes are, or if both are JSON with the same content, so field order and spacing do not matter. A codec with another format must encode deterministically, otherwise a resend can be reported as a conflict. A resend must therefore reuse the original payload: rebuilding it with a new timestamp or an added field makes it a different signal.
 - **Commit resend**: only the last applied `CommitID` is recognized, before any lease or version check. Resending a commit that kept the lease returns `ErrStaleLease` unless the execution is still `running` under the same `LeaseToken`. Resending one that released the lease succeeds.
 - **Retry**: backends call `RetryRequest.Validate`, then `RetryRequest.Resolve` with the status and journal, and write the marker it returns together with the new status. The read, the check, and the write must be atomic with respect to other changes of that execution. `Resolve` needs only `Seq`, `Type`, `StepKey`, and `Attempt` of each event, plus the payload of retry markers. A retry ID already in the journal succeeds without changing anything, whatever the status, unless it was applied with a different confirmation.
 - **Attempt**: a commit with journal events resets it to 0. `RecoverExpired` and a release with `CountAttempt` increment it and fail the execution at `MaxAttempts`. A requested cancellation takes precedence.
