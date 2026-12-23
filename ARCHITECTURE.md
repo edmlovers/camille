@@ -151,9 +151,53 @@ A deferred `Step` is ordinary workflow code when the function returns a value, r
 
 - A call from any other goroutine is refused, logged, and ends that goroutine with `runtime.Goexit` (its deferred calls still run). Signal completion of such a goroutine with `defer`, otherwise code that waits for it hangs. A call from inside a step function panics there.
 - **While a step runs**, a refused call means that the step is not recorded as completed, whatever it returns and even if it recovers the panic. An ordinary step is recorded as `step_misused` and fails the execution with an error that names the call; the retry policy does not apply and the workflow cannot catch it. An at-most-once step records an unknown outcome with that reason. After fixing the code, a manual retry runs the step again (an at-most-once step needs confirmation).
-- **After a step has run in the same turn**, a refused call fails the execution at the end of the turn, because replay would not repeat the call. If the turn has already ended, because the execution is parked or its lease is lost, the call is stored as a signal with the reserved name `camille.refused-primitive`, and the execution fails when it would otherwise complete; an execution with more than one turn therefore costs one extra read when it completes. Finished steps stay recorded, so a manual retry continues without the work of the refused call: do that work separately before retrying.
+- **After a step has run, or while the execution parks, in the same turn**, a refused call fails the execution at the end of the turn, because replay would not repeat the call. Finished steps stay recorded, so a manual retry continues without the work of the refused call: do that work separately before retrying.
 - **Before any step has run in the turn**, the execution is released as a mismatch, since the next attempt repeats the call.
-- After the execution has finished, the call is only refused and logged. The same happens if the worker crashes, or storage stays unavailable, before the refusal is recorded.
+- **After the turn has ended**, because the execution parked, finished, or lost its lease, the call is only refused and logged as an error. This is the remaining limit: a goroutine that outlives its turn can lose its work while the execution goes on and completes. The same happens if the worker crashes before it records the refusal. Wait inside the step for every goroutine that the step starts, and alert on that log message.
+
+**`Cancel` stops an execution, it does not undo it.** When `Cancel` returns nil, the store has accepted the request. For an execution that no worker holds, nothing more runs. For a running one:
+
+- Every checkpoint tells the worker about the request, so no step starts after a checkpoint that was written once `Cancel` had returned. At most one more step can run: the one already running, or an ordinary step about to start whose preceding checkpoint, or claim, came before the request.
+- An at-most-once step does not run if the request came before its start was recorded. The start is then followed by `step_retry_scheduled` with the reason that it never ran, and a plain retry runs that same attempt without confirmation.
+- The context of the running step is canceled at the next lease renewal (every `leaseTTL / 3`). A step that ignores that keeps running. If it still finishes, its outcome is recorded.
+- The execution then becomes `canceled`, also when the step that just finished was the last one. Completed steps stay recorded, and a manual retry continues after them.
+- If the workflow function has already returned when the worker learns of the request, the execution ends `completed` or `failed` as usual. So `Cancel` returning nil does not promise the status `canceled`: read the final status before acting on it.
+
+`Cancel` never runs compensation, neither handled failures nor deferred steps. Use it to stop a broken execution. Model a business cancellation, such as a customer who cancels an order, as a signal, so that the workflow can refund.
+
+**Wait on one signal name for every decision.** Only one name can be awaited at a time, so an approval and a cancellation under two names can miss each other. Send both as one "decision" signal, and drain it without waiting before a step that cannot be undone:
+
+```go
+decision, err := sdk.WaitForEvent[Decision](ctx, "decision", sdk.WithWaitTimeout(time.Hour))
+for err == nil && !decision.Cancel {
+	decision, err = sdk.WaitForEvent[Decision](ctx, "decision", sdk.WithWaitTimeout(0))
+}
+if err == nil {
+	return refund(ctx)
+}
+if !errors.Is(err, sdk.ErrTimeout) {
+	return "", err
+}
+return ship(ctx)
+```
+
+In this example, no decision within the hour also means that the order ships. A signal that arrives after the last drain is not seen.
+
+A wait's deadline is a fixed time and keeps running while the execution is `failed`, and a finished execution accepts no new signals. After a late retry, the wait can therefore time out at once unless a signal was already buffered.
+
+**Expect side effects that the journal does not show.**
+
+- An ordinary step that failed or timed out may still have had its effect. Compensate by the idempotency key that was sent to the provider, not by an ID from the step's result, and treat "nothing to refund" as success:
+
+```go
+key := ctx.ExecutionID() + "/charge"
+if _, err := sdk.Step(ctx, "charge", chargeWith(key)); err != nil {
+	_, err = sdk.Step(ctx, "refund", refundByKey(key))
+	return "", err
+}
+```
+
+- A stalled worker can act late, even after another worker has run the compensation. The provider must therefore reject a charge or reservation whose key was already released or refunded. Camille cannot prevent this, because its fencing protects only its own store.
 
 **Use `Version` to change a workflow that has executions in flight.** `Version(ctx, changeID, minSupported, maxSupported)` returns one value per change ID for the whole execution, decided by the first call:
 
@@ -211,9 +255,11 @@ Contract rules every backend must follow:
 - **Identity**: a caller supplies either an execution ID or an idempotency key, never both. Backends call `Execution.WithResolvedIdentity`, which rejects invalid combinations and derives the ID as a SHA-256 over the length-prefixed queue followed by the key.
 - **Commit validation**: backends call `CommitTurnRequest.Validate` first. A `CommitID` is required, `KeepLease` is set exactly when the new status is `running`, and `CountAttempt` is allowed only on a release to `pending` without journal events.
 - **Names**: backends reject every invalid name with a `*InvalidNameError`, on reads too, by calling the shared validation (`WithResolvedIdentity`, the `Validate` methods, `ValidateClaim`, `ValidateSignalQuery`, `ValidateName`) before anything else.
-- **Existing identity**: when the execution already exists, `CreateExecution` calls `Execution.RequireSameWorkflow` and returns its `*WorkflowConflictError`, which is permanent and names both workflows. With the same workflow it returns the existing execution, whatever the input.
+- **Existing identity**: when the execution already exists, `CreateExecution` calls `Execution.RequireSameWorkflowAndQueue` and returns its `*WorkflowConflictError`, which is permanent and names both workflows and queues. With the same workflow and queue it returns the existing execution, whatever the input.
 - **Commit outcome**: backends call `CommitTurnRequest.Resolve` with the current execution, whether an unconsumed signal named `WaitingSignal` exists besides the one this commit consumes, and the time, and write the execution it returns together with the events and the signal consumption. `Resolve` needs the status, version, lease, `Attempt`, `MaxAttempts`, `CancelRequested`, `LastCommitID`, `LastCommitStatus`, and `Error`; the fields it does not get, such as the input, must stay unchanged. The read, the decision, and the write must be atomic with respect to other changes of that execution.
 - **Commit status**: `CommitTurnResult.Status` is the status that the commit wrote, which can differ from the requested one. It is stored as `LastCommitStatus`, so a resend reports the same status even after the execution has moved on.
+- **Cancellation in commits**: a commit that keeps the lease returns `CancelRequested`, read under the same lock as the write. The engine starts no step after it. A resend reports the current value, so it can change from false to true. A commit that releases the lease reports a cancellation only as its status.
+- **Signal identity**: a signal ID belongs to one name and payload within its execution. Backends compare a resend with the stored signal through `Signal.RequireSame`, also when it was consumed or the execution has finished: the same signal succeeds, another one gets a permanent `*SignalConflictError`. Payloads are equal if their bytes are, or if both are JSON with the same content, so field order and spacing do not matter. A codec with another format must encode deterministically, otherwise a resend can be reported as a conflict.
 - **Commit resend**: only the last applied `CommitID` is recognized, before any lease or version check. Resending a commit that kept the lease returns `ErrStaleLease` unless the execution is still `running` under the same `LeaseToken`. Resending one that released the lease succeeds.
 - **Retry**: backends call `RetryRequest.Validate`, then `RetryRequest.Resolve` with the status and journal, and write the marker it returns together with the new status. The read, the check, and the write must be atomic with respect to other changes of that execution. `Resolve` needs only `Seq`, `Type`, `StepKey`, and `Attempt` of each event, plus the payload of retry markers. A retry ID already in the journal succeeds without changing anything, whatever the status, unless it was applied with a different confirmation.
 - **Attempt**: a commit with journal events resets it to 0. `RecoverExpired` and a release with `CountAttempt` increment it and fail the execution at `MaxAttempts`. A requested cancellation takes precedence.
@@ -237,9 +283,10 @@ Contract rules every backend must follow:
 | **Crash with step outcome unknown** | The step re-runs, unless it is at-most-once. In that case the next worker records the outcome as unknown and the step returns an `OutcomeUnknownError` (ADR-0007). |
 | **Lease lost between an at-most-once start and the step** | The stalled worker can still run the step after another worker has recorded its outcome as unknown. The step runs once at most, but the workflow may already have acted on the unknown outcome (ADR-0007). |
 | **Start, signal, or retry during an outage** | Up to 6 tries within 10 s, or until the caller's context ends, then an error to the caller, who can resend safely with the same idempotency key, execution ID, signal ID, or retry ID. A generated ID is fixed before the first try, but the caller does not learn it, so a caller that wants to resend must supply its own. |
+| **Signal ID used for another signal** | The sender gets a permanent `*SignalConflictError`, and nothing is delivered. An identical resend succeeds. |
 | **Signal to a finished execution** | `ErrExecutionFinished`, unless that signal ID was already accepted. |
 | **Lost signal wakeup** | `DeliverSignal` locks the execution row (`FOR UPDATE` in Postgres) before inserting the signal and waking `waiting` executions, serializing with `CommitTurn`. |
-| **Duplicate workflow trigger** | The execution ID is derived from `(queue, idempotency_key)`, so a second create finds and returns the existing execution. If that execution belongs to another workflow, the start fails with a `*WorkflowConflictError`. |
+| **Duplicate workflow trigger** | The execution ID is derived from `(queue, idempotency_key)`, so a second create finds and returns the existing execution. If that execution belongs to another workflow or, with an explicit execution ID, to another queue, the start fails with a `*WorkflowConflictError`. |
 | **Old and new code running side by side** | Workers claim only registered workflows, and a journal mismatch releases the execution for another worker (ADR-0008). |
 | **Operator retries a failed execution** | The failed step at the end of the journal re-runs with a fresh retry budget. Completed steps, and failures that the workflow moved past, are replayed, even if the compensation that followed left no outcome. Repeating an at-most-once step whose side effect may have happened needs confirmation. |
 | **Poison pill / Crash loop** | `Attempt` increments on each lease expiry or journal mismatch and returns to 0 when a journal event is committed. Reaching `MaxAttempts` without progress transitions to `failed` with full error details. |
@@ -288,7 +335,7 @@ Contract rules every backend must follow:
 - **Step-Level Retry with Durable Backoff**: Each `Step` supports its own `RetryPolicy` and `NonRetryableError`. Failed retryable attempts are persisted and the execution parks as `pending` with `wakeup_at = now + backoff` (releasing the worker slot and working instantaneously with virtual clocks). `Execution.MaxAttempts` bounds consecutive crashes without progress.
 - **Buffered Signal Inbox**: `WaitForEvent` consumes signals FIFO per `(ExecutionID, Name)` even if delivered before the workflow parks, marking `ConsumedSeq` on consumption, with optional timeout returning `ErrTimeout`. Without a timeout it waits without limit; a timeout of zero or less takes a buffered signal or times out at once.
 - **`Version` Primitive**: Temporal-style `Version(ctx, changeID, minSupported, maxSupported) int` with one value per change ID and execution, recorded in the journal and validated against `[minSupported, maxSupported]` on every call (see "Rules for Workflow Code").
-- **Cooperative Cancellation**: `RenewLease` signals cancellation (`ErrExecutionCanceled`) to the Heartbeater, which tells the Runner to cancel the active `Step`'s `context.Context`. A step that still finishes successfully is recorded before the execution becomes `canceled`.
+- **Cooperative Cancellation**: `CommitTurn` reports a requested cancellation at every checkpoint, after which no step starts. During a step, `RenewLease` signals cancellation (`ErrExecutionCanceled`) to the Heartbeater, which tells the Runner to cancel the active `Step`'s `context.Context`. A step that still finishes successfully is recorded before the execution becomes `canceled` (see "Rules for Workflow Code").
 - **Wakeup & Dependencies**: Configurable worker `PollInterval` plus an in-process wake channel in Embedded mode. Core, SDK, `memory`, `storagetest`, and `durabletest` have zero external dependencies (using `log/slog` and lightweight observability hooks); only `storage/postgres` (with `//go:embed` SQL migrations) and its test helper `internal/postgrestest` import `jackc/pgx/v5`.
 - **CLI & Local Replay** (CLI planned for M3): `camille` CLI connects directly to Postgres via `--dsn`/`CAMILLE_DSN` for `inspect` (`--json`, `--export`), `cancel`, and `retry`, paired with `durabletest.ReplayFromJSON` for local determinism testing against user workflow code.
 

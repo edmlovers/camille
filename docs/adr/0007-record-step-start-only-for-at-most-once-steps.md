@@ -17,6 +17,8 @@ When the side effect may have happened, the outcome is recorded as unknown and t
 - A workflow primitive refused while the step ran, whatever the step returned: the work it stands for did not happen.
 - A shutdown that interrupts the worker right after the start was recorded. The step did not run, but this is treated like any other start without an outcome.
 
+A start whose step provably never ran, because the **Execution** was canceled before that start was recorded, is not unknown. It is followed by `step_retry_scheduled` with the previous attempt number, so a plain **Retry** runs the step without confirmation.
+
 Every other returned error is a known outcome and follows the retry policy, with a new start record per attempt. The step's author must not return a plain error when the side effect may have happened.
 
 ## Manual Retry
