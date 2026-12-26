@@ -150,6 +150,43 @@ if errors.As(err, &unconfirmed) {
 }
 ```
 
+### Resolving an At-Most-Once Step
+
+If the provider shows that the side effect did happen, repeating the step is wrong. A resolution records the step's result instead, and the execution continues after it:
+
+```go
+err := sdk.ResolveStep(ctx, client, orderWorkflow, execID, unconfirmed.StartSeq, Receipt{ID: "ch_9"},
+	sdk.WithResolveID("incident-42"), sdk.WithResolveNote("Stripe ch_9, ticket 7"))
+```
+
+It is a retry with another decision: the same store call, the same ID rules, and the same way of naming the start. It appends two events in one atomic write, and returns the execution to `pending`:
+
+1. `execution_retried`, with the ID, the resolved start, and the optional note (at most 512 bytes).
+2. `step_resolved`, with the step key, the attempt, and the supplied result. The engine never writes this type, so it always means that an operator decided.
+
+| Situation | Outcome |
+|---|---|
+| The journal ends with a start without an outcome, an unknown outcome, or a lost result of an at-most-once step, on a `failed` or `canceled` execution | Accepted for that start only. Retry markers after it do not matter, not even a confirmed repeat that never started. |
+| A confirmed repeat did start | Only that later start can be resolved. |
+| Another start is named | `*ResolutionRejectedError`, which names the right one. |
+| Anything was recorded after the step, including that the workflow handled the unknown outcome | Rejected. The workflow has already acted on the outcome it saw. |
+| The step is ordinary, completed, failed with a known error, or provably never ran | Rejected. |
+| The start already has a supplied result, and nothing was recorded after it | `*ResolutionRejectedError` with `ResolvedSeq`. Another result is accepted only if it names that event (`sdk.WithReplacedResult`), so a delayed second request cannot overwrite the first. A repeat stays impossible. |
+| The same ID is sent again | Succeeds without a change if the start, the replaced result, the note, and the result are the same, and is rejected otherwise. Results are compared like signal payloads. |
+
+The result is checked before anything changes, by the part that knows enough to do so:
+
+- **`sdk.ResolveStep`** takes the workflow definition. It replays the journal with the proposed result in the caller's process and stops when the step has read it, so no step runs and nothing is written. The result must have exactly the Go type that `Step` returns there, and must survive the codec. Code that does not match the journal is rejected as well. Its two reads give up after 10 s and are not retried; resend the request with the same ID.
+- **`client.ResolveStepEncoded`** takes encoded bytes, for callers without the workflow's types, such as a CLI. It can check only that they are valid JSON when the client uses the JSON codec.
+- Both apply the client's payload limit. The store checks the state, the start, the ID, and the note, atomically with the write.
+
+If encoded bytes turn out not to match the step's type, the worker reports a mismatch when it replays `step_resolved`: the step has a result, so it never runs again. The execution is released with backoff and becomes `failed` after `MaxAttempts`; `Cancel` stops it sooner. The operator can then replace the result.
+
+What a resolution cannot do:
+
+- **Stop a worker that is only stalled.** One that recorded its start and then lost its lease can still run the step after the operator has resolved it. Fencing rejects whatever it tries to record, so the journal keeps the operator's result, but the side effect can still happen late, for example after the operator has charged the card by hand. Make sure that the worker is gone, or rely on the provider's idempotency key.
+- **Take back what an earlier result caused.** An ordinary step that ran after the resolution, but crashed before it recorded an outcome, leaves no trace. Replacing the result then runs that step again with the new value.
+
 ### Rules for Workflow Code
 
 **The engine ends a turn by unwinding the workflow function with a panic**: when it parks, schedules a retry, loses its lease, is canceled or shut down, finds a mismatch, or fails in a way that the workflow cannot catch (a lost step result, a limit, a panic inside a step). The first such outcome is final for the turn:
@@ -259,7 +296,7 @@ Core methods:
 - `DeliverSignal(ctx, execID, signal) error`
 - `ListUnconsumedSignals(ctx, execID, name) ([]Signal, error)`
 - `CancelExecution(ctx, execID) error`
-- `RetryExecution(ctx, execID, retry RetryRequest) error`: appends a retry marker to the journal; idempotent per `RetryRequest.ID`
+- `RetryExecution(ctx, execID, retry RetryRequest) error`: appends a retry marker to the journal, followed by the supplied result if the request resolves a step; idempotent per `RetryRequest.ID`
 - `GetExecution(ctx, execID) (Execution, error)`
 - `LoadJournal(ctx, execID) ([]JournalEvent, error)`
 - `ListExecutions(ctx, filter) ([]Execution, error)`
@@ -278,7 +315,7 @@ Contract rules every backend must follow:
 - **Cancellation in commits**: a commit that keeps the lease returns `CancelRequested`, read under the same lock as the write. The engine starts no step after it. A resend reports the current value, so it can change from false to true. A commit that releases the lease reports a cancellation only as its status.
 - **Signal identity**: a signal ID belongs to one name and payload within its execution. Backends compare a resend with the stored signal through `Signal.RequireSame`, also when it was consumed or the execution has finished: the same signal succeeds, another one gets a permanent `*SignalConflictError`. Payloads are equal if their bytes are, or if both are JSON with the same content, so field order and spacing do not matter. A codec with another format must encode deterministically, otherwise a resend can be reported as a conflict. A resend must therefore reuse the original payload: rebuilding it with a new timestamp or an added field makes it a different signal.
 - **Commit resend**: only the last applied `CommitID` is recognized, before any lease or version check. Resending a commit that kept the lease returns `ErrStaleLease` unless the execution is still `running` under the same `LeaseToken`. Resending one that released the lease succeeds.
-- **Retry**: backends call `RetryRequest.Validate`, then `RetryRequest.Resolve` with the status and journal, and write the marker it returns together with the new status. The read, the check, and the write must be atomic with respect to other changes of that execution. `Resolve` needs only `Seq`, `Type`, `StepKey`, and `Attempt` of each event, plus the payload of retry markers. A retry ID already in the journal succeeds without changing anything, whatever the status, unless it was applied with a different confirmation.
+- **Retry**: backends call `RetryRequest.Validate`, then `RetryRequest.Resolve` with the status and journal, and write all events it returns together with the new status. The read, the check, and the write must be atomic with respect to other changes of that execution. `Resolve` needs only `Seq`, `Type`, `StepKey`, and `Attempt` of each event, plus the payload of retry markers and `step_resolved` events. A retry ID already in the journal succeeds without changing anything, whatever the status, unless it was applied with a different decision or result.
 - **Attempt**: a commit with journal events resets it to 0. `RecoverExpired` and a release with `CountAttempt` increment it and fail the execution at `MaxAttempts`. A requested cancellation takes precedence.
 - **Version**: `RenewLease`, and `CancelExecution` on a running execution, never change it. An expired lease that nobody has recovered can still be renewed and committed.
 - **Errors**: `ErrPermanent` (which `ErrInvalidTransition` wraps) means the same request can never be accepted; backends wrap it for their own limits. `ErrStaleLease`, `ErrExecutionCanceled`, `ErrExecutionFinished`, and `ErrNotFound` are definite answers. Any other error may pass and is worth retrying (`storage.IsTransient`). A worker that gets `ErrNotFound` for an execution it holds treats it as deleted: it stops and records nothing, as with a lost lease.
@@ -299,7 +336,7 @@ Contract rules every backend must follow:
 | **Storage node lost** | The backend fails over without losing acknowledged commits; PostgreSQL requires synchronous replication (see `docs/postgres-ha.md`). |
 | **Storage answers reads but cannot commit** (a PostgreSQL primary without its synchronous standby) | Treated as an outage: only an acknowledged write counts as a sign of recovery, so no Recoverer revokes a lease that a live worker could not renew. |
 | **Crash with step outcome unknown** | The step re-runs, unless it is at-most-once. In that case the next worker records the outcome as unknown and the step returns an `OutcomeUnknownError` (ADR-0007). |
-| **Lease lost between an at-most-once start and the step** | The stalled worker can still run the step after another worker has recorded its outcome as unknown. The step runs once at most, but the workflow may already have acted on the unknown outcome (ADR-0007). |
+| **Lease lost between an at-most-once start and the step** | The stalled worker can still run the step after another worker has recorded its outcome as unknown. The step runs once at most, but the workflow may already have acted on the unknown outcome, or on a result that an operator supplied (ADR-0007). Fencing keeps the late outcome out of the journal. |
 | **Start, signal, or retry during an outage** | Up to 6 tries within 10 s, or until the caller's context ends, then an error to the caller, who can resend safely with the same idempotency key, execution ID, signal ID, or retry ID. A generated ID is fixed before the first try, but the caller does not learn it, so a caller that wants to resend must supply its own. |
 | **Signal ID used for another signal** | The sender gets a permanent `*SignalConflictError`, and nothing is delivered. An identical resend succeeds. |
 | **Signal to a finished execution** | `ErrExecutionFinished`, unless that signal ID was already accepted. |
@@ -307,6 +344,7 @@ Contract rules every backend must follow:
 | **Duplicate workflow trigger** | The execution ID is derived from `(queue, idempotency_key)`, so a second create finds and returns the existing execution. If that execution belongs to another workflow or, with an explicit execution ID, to another queue, the start fails with a `*WorkflowConflictError`. |
 | **Old and new code running side by side** | Workers claim only registered workflows, and a journal mismatch releases the execution for another worker (ADR-0008). |
 | **Operator retries a failed execution** | The failed step at the end of the journal re-runs with a fresh retry budget. Completed steps, and failures that the workflow moved past, are replayed, even if the compensation that followed left no outcome. Repeating an at-most-once step whose side effect may have happened needs confirmation. |
+| **Operator knows that the side effect happened** | A resolution records the supplied result for the named start, and the execution continues without running the step (see "Resolving an At-Most-Once Step"). |
 | **Poison pill / Crash loop** | `Attempt` increments on each lease expiry or journal mismatch and returns to 0 when a journal event is committed. Reaching `MaxAttempts` without progress transitions to `failed` with full error details. |
 | **Graceful shutdown** | On `SIGTERM`, stop Poller and Recoverer, let Runners finish their current step and release their executions, let the Checkpointer finish, then stop the Heartbeater. After `ShutdownGracePeriod` (20 s), cancel running steps, discard errors caused by that cancellation (an at-most-once step records its outcome as unknown instead), and release the executions to `pending` without counting an `Attempt`. After a further `ShutdownCancelTimeout` (5 s) the worker stops regardless: a step that ignores cancellation, or a commit that storage still has not accepted, is left to lease expiry. |
 
@@ -341,7 +379,7 @@ Contract rules every backend must follow:
 ├── internal/
 │   └── postgrestest/  # Isolated PostgreSQL schemas for tests
 └── cmd/
-    └── camille/       # Planned for M3: CLI to list, inspect, cancel, retry (and server in v0.2)
+    └── camille/       # Planned for M3: CLI to list, inspect, cancel, retry, resolve (and server in v0.2)
 ```
 
 ---
@@ -356,7 +394,7 @@ Contract rules every backend must follow:
 - **`Version` Primitive**: Temporal-style `Version(ctx, changeID, minSupported, maxSupported) int` with one value per change ID and execution, recorded in the journal and validated against `[minSupported, maxSupported]` on every call (see "Rules for Workflow Code").
 - **Cooperative Cancellation**: `CommitTurn` reports a requested cancellation at every checkpoint, after which no step starts. During a step, `RenewLease` signals cancellation (`ErrExecutionCanceled`) to the Heartbeater, which tells the Runner to cancel the active `Step`'s `context.Context`. A step that still finishes successfully is recorded before the execution becomes `canceled` (see "Rules for Workflow Code").
 - **Wakeup & Dependencies**: Configurable worker `PollInterval` plus an in-process wake channel in Embedded mode. Core, SDK, `memory`, `storagetest`, and `durabletest` have zero external dependencies (using `log/slog`, hooks, and snapshots); only `storage/postgres` (with `//go:embed` SQL migrations) and its test helper `internal/postgrestest` import `jackc/pgx/v5`.
-- **CLI & Local Replay** (CLI planned for M3): `camille` CLI connects directly to Postgres via `--dsn`/`CAMILLE_DSN` for `inspect` (`--json`, `--export`), `cancel`, and `retry`, paired with `durabletest.ReplayFromJSON` for local determinism testing against user workflow code.
+- **CLI & Local Replay** (CLI planned for M3): `camille` CLI connects directly to Postgres via `--dsn`/`CAMILLE_DSN` for `inspect` (`--json`, `--export`), `cancel`, `retry`, and `resolve`, paired with `durabletest.ReplayFromJSON` for local determinism testing against user workflow code.
 
 ---
 
@@ -365,7 +403,7 @@ Contract rules every backend must follow:
 - **v0.1.0**, the first public release, production-ready (delivered in 3 milestones):
   - **M1**: Core `engine`, `protocol`, typed `sdk`, `storage/memory`, `storage/storagetest`, `durabletest` (Virtual Clock + JSON replay).
   - **M2**: Store contract for HA backends, channel-based worker components, `storage/postgres` (`pgx/v5` + embedded migrations + `docker-compose.yml`) + `FaultyStore` chaos wrapper.
-  - **M3**: Production readiness: real PostgreSQL failover tests, retention of finished executions, operational metrics, `cmd/camille` CLI (`list`, `inspect`, `cancel`, `retry`, `--export`), load and soak tests, operations guide.
+  - **M3**: Production readiness: real PostgreSQL failover tests, retention of finished executions, operational metrics, `cmd/camille` CLI (`list`, `inspect`, `cancel`, `retry`, `resolve`, `--export`), load and soak tests, operations guide.
 - **v0.2.0**: Standalone Server (ConnectRPC/gRPC) + Remote Go Client + DynamoDB backend + SQLite backend.
 - **v0.3.0**: `Parallel` steps, S3 backend, Sharded Dispatcher, polyglot SDKs (TS/Python).
 

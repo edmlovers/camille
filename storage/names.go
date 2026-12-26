@@ -22,6 +22,7 @@ const (
 	NameSignalID       NameKind = "signal ID"
 	NameRetryID        NameKind = "retry ID"
 	NameChangeID       NameKind = "version change ID"
+	NameResolutionNote NameKind = "resolution note"
 )
 
 type InvalidNameError struct {

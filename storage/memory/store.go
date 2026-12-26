@@ -470,11 +470,11 @@ func (s *Store) RetryExecution(ctx context.Context, execID string, retry storage
 	}
 
 	now := s.clock.Now()
-	marker, alreadyApplied, err := retry.Resolve(execID, exec.Status, s.journals[execID], now)
+	added, alreadyApplied, err := retry.Resolve(execID, exec.Status, s.journals[execID], now)
 	if err != nil || alreadyApplied {
 		return err
 	}
-	s.journals[execID] = append(s.journals[execID], marker)
+	s.journals[execID] = append(s.journals[execID], added...)
 	exec.Status = storage.StatusPending
 	exec.Error = ""
 	exec.CancelRequested = false

@@ -45,6 +45,7 @@ const (
 	PayloadOutput     PayloadKind = "output of workflow"
 	PayloadStepResult PayloadKind = "result of step"
 	PayloadSignal     PayloadKind = "payload of signal"
+	PayloadResolution PayloadKind = "result for the step started at journal seq"
 )
 
 type PayloadTooLargeError struct {

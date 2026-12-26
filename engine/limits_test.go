@@ -633,3 +633,23 @@ func TestDurationWarningDuringAStepAndAfterALateRetry(t *testing.T) {
 		t.Fatalf("expected a warning after a late retry, got %d", got)
 	}
 }
+
+func TestDurationWarningAfterALateResolution(t *testing.T) {
+	h := durabletest.New(t)
+	logs := newLogRecords()
+	eng := engine.NewEmbedded(h.Store, engine.Config{Clock: h.Clock, Logger: slog.New(logs)})
+	wf := sdk.NewWorkflow("pay", func(ctx *sdk.Context, _ struct{}) (string, error) {
+		return sdk.Step(ctx, "charge", func(context.Context) (string, error) { return "", sdk.ErrOutcomeUnknown }, sdk.WithAtMostOnce())
+	})
+	sdk.Register(eng, wf)
+	handle := mustStart(t, eng, wf, "pay-1")
+	processAll(t, eng)
+	h.Clock.Advance(48 * time.Hour)
+	if err := sdk.ResolveStep(context.Background(), h.Client, wf, handle.ID, 1, "paid"); err != nil {
+		t.Fatal(err)
+	}
+	processAll(t, eng)
+	if exec, got := mustGet(t, handle), len(logs.warnings("older than")); exec.Status != storage.StatusCompleted || got != 1 {
+		t.Fatalf("expected a completed execution and one warning, got %s and %d", exec.Status, got)
+	}
+}

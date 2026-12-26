@@ -55,7 +55,7 @@ They only grow, and start at zero in each process.
 | `LeasesRecovered` | Expired **Lease**s that this worker returned to the queue. | A worker crashed, was killed before it could stop, or was cut off. |
 | `PoisonPills` | **Execution**s failed after `MaxAttempts` **Attempt**s without progress, by repeated crashes or by mismatches. | Find the cause, then **Retry** it. |
 | `Mismatches` | **Turn**s released because this worker's code does not match the **Execution**'s journal or input. | Normal for a short time in a rolling deploy. Otherwise, use `Version` or roll back before the **Execution** becomes a poison pill. |
-| `OutcomesUnknown` | **At-Most-Once Step**s recorded with an unknown outcome. | Ask the external system whether the side effect happened. Nothing repeats the step by itself. |
+| `OutcomesUnknown` | **At-Most-Once Step**s recorded with an unknown outcome. | [Settle it](#when-the-outcome-of-a-step-is-unknown). Nothing repeats the step by itself. |
 | `StorageOutages` | Times that storage became unavailable. It shows outages that begin and end between two scrapes. | |
 | `HookEventsDropped` | Hook events that were not delivered. | Make the hook faster. |
 | `HookFailures` | Hook calls that panicked or ended their goroutine. | Fix the hook. The stack is in the log. |
@@ -74,7 +74,7 @@ A total can miss an event in two cases: the process died, or the store applied a
 | `OnLeasesRecovered` | Once per batch of up to 100, with the new status of each **Execution**. | Incidents |
 | `OnMismatch` | A **Turn** found a mismatch. Includes the error and the time of the next try. | Incidents |
 | `OnPoisonPill` | An **Execution** failed because it ran out of **Attempt**s. | Incidents |
-| `OnOutcomeUnknown` | An unknown outcome was recorded. | Incidents |
+| `OnOutcomeUnknown` | An unknown outcome was recorded. Includes the `StartSeq` that a confirmed **Retry** or a **Resolution** needs. | Incidents |
 | `OnStorageUnavailable`, `OnStorageRestored` | An outage is noticed, or the first write after it succeeds. | Incidents |
 
 - **All hooks are asynchronous.** The worker puts the event into a buffer and goes on. No event waits for a hook, so a slow hook cannot delay a renewal, a **Checkpoint**, a claim or a step.
@@ -85,6 +85,17 @@ A total can miss an event in two cases: the process died, or the store applied a
 - Events do not carry inputs or results. They can carry error texts, which may contain data from your steps.
 
 **Do not use IDs as metric labels.** Execution IDs grow without limit, and step keys often contain data such as an order number. The names of workflows that this worker has registered are safe. Names of unregistered workflows come from whoever starts **Execution**s, so combine them with `Unregistered()`. Put IDs into logs.
+
+## When the outcome of a step is unknown
+
+1. Make sure that the worker that ran the step is really gone. One that is only stalled can still cause the side effect late.
+2. Ask the provider whether the side effect happened, by the idempotency key that the step sent.
+3. Read the **Execution**. If the workflow handled the unknown outcome and went on, there is nothing to repeat or resolve in Camille.
+4. If the **Execution** has stopped (`failed` or `canceled`) at this step, choose one:
+   - **It did not happen**: `client.Retry(ctx, execID, sdk.WithConfirmedRepeat(startSeq))` runs the step again.
+   - **It did happen**: `sdk.ResolveStep(ctx, client, workflow, execID, startSeq, result)` records the result that you supply, and the workflow continues without running the step again.
+
+`startSeq` is `OutcomeUnknown.StartSeq` in the hook, and `RepeatNotConfirmedError.StartSeq` if you call `client.Retry` without a confirmation.
 
 ## Alerts
 
@@ -98,7 +109,7 @@ These are starting points for the default settings: a lease TTL of 30 s and five
 | Lease lost | `sum by (queue) (increase(camille_leases_lost_total[15m])) > 0` | Ticket | Healthy workers renew every 10 s and never lose a **Lease**. |
 | Leases recovered | `sum by (queue) (increase(camille_leases_recovered_total[15m])) > 0` | Ticket | A worker that stops properly leaves nothing to recover, also in a deploy. If it fires in every deploy, allow more time before the process is killed. |
 | Poison pill | `sum by (queue) (increase(camille_poison_pills_total[15m])) > 0` | Page | The **Execution** has failed and will not continue by itself. |
-| Unknown outcome | `sum by (queue) (increase(camille_outcomes_unknown_total[15m])) > 0` | Page, or a ticket if the workflow handles it | Money may have moved. Only the external system knows. |
+| Unknown outcome | `sum by (queue) (increase(camille_outcomes_unknown_total[15m])) > 0` | Page, or a ticket if the workflow handles it | Money may have moved, and only the provider knows. Check there, then [retry with confirmation or call `sdk.ResolveStep`](#when-the-outcome-of-a-step-is-unknown). |
 | Mismatch | `sum by (queue) (increase(camille_mismatches_total[5m])) > 0` | Ticket; mute during a deploy | With the default delays, an **Execution** fails 7.5 minutes after its first mismatch. |
 | Backlog too old | `max by (queue, workflow) (camille_backlog_oldest_seconds) > 60` for 5 minutes | Ticket | A free worker claims ready work within about 0.1 s, so a minute means that there is too little capacity. Replace it with the delay that your users accept. |
 | No worker for a workflow | `min by (queue) (camille_backlog_unregistered_oldest_seconds) > 600` | Page | Longer than a deploy should take (7.5 minutes). These **Execution**s wait until a worker registers the workflow. |
@@ -151,7 +162,7 @@ func (m *StepMetrics) Hooks(logger *slog.Logger) engine.Hooks {
 			logger.Error("poison pill", "execution_id", ev.Execution.ID, "workflow", ev.Execution.WorkflowName, "error", ev.Err)
 		},
 		OnOutcomeUnknown: func(ev engine.OutcomeUnknown) {
-			logger.Error("check this side effect", "execution_id", ev.Execution.ID, "step", ev.StepKey, "reason", ev.Reason)
+			logger.Error("check this side effect", "execution_id", ev.Execution.ID, "step", ev.StepKey, "start_seq", ev.StartSeq, "reason", ev.Reason)
 		},
 	}
 }

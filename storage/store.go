@@ -70,6 +70,7 @@ const (
 	EventStepStarted        EventType = "step_started"
 	EventStepOutcomeUnknown EventType = "step_outcome_unknown"
 	EventStepResultLost     EventType = "step_result_lost"
+	EventStepResolved       EventType = "step_resolved"
 	EventStepMisused        EventType = "step_misused"
 	EventFailureHandled     EventType = "step_failure_handled"
 	EventSleepScheduled     EventType = "sleep_scheduled"

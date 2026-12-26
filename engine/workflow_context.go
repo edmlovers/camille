@@ -41,6 +41,7 @@ type WorkflowContext struct {
 	replayOnly bool
 	versions   map[string]decidedVersion
 	guard      *primitiveGuard
+	proposal   *proposedResult
 }
 
 func (w *WorkflowContext) Context() context.Context {
@@ -182,13 +183,14 @@ func (w *WorkflowContext) DecodeStepResult(payload []byte, target any) {
 }
 
 func (w *WorkflowContext) decodeStepResult(payload []byte, target any) {
-	if len(payload) == 0 {
-		return
+	w.requireProposedType(target)
+	if len(payload) > 0 {
+		if err := w.codec.Unmarshal(payload, target); err != nil {
+			completed := w.journal[w.cursor-1]
+			w.abortMismatch(completed, completed.Type, completed.StepKey, fmt.Sprintf("this code cannot decode the recorded step result: %s", recordableText(err.Error())))
+		}
 	}
-	if err := w.codec.Unmarshal(payload, target); err != nil {
-		completed := w.journal[w.cursor-1]
-		w.abortMismatch(completed, completed.Type, completed.StepKey, fmt.Sprintf("this code cannot decode the recorded step result: %s", recordableText(err.Error())))
-	}
+	w.acceptProposedResult()
 }
 
 func failureFromPanic(recovered any) error {

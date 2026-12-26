@@ -40,7 +40,7 @@ func (l *incidentLog) hooks() engine.Hooks {
 		OnMismatch:   func(ev engine.Mismatch) { l.add("%s mismatched on attempt %d", ev.Execution.ID, ev.Attempt) },
 		OnPoisonPill: func(ev engine.PoisonPill) { l.add("%s poisoned on attempt %d", ev.Execution.ID, ev.Attempt) },
 		OnOutcomeUnknown: func(ev engine.OutcomeUnknown) {
-			l.add("outcome of %s/%s unknown: %s", ev.Execution.ID, ev.StepKey, ev.Reason)
+			l.add("outcome of %s/%s started at %d unknown: %s", ev.Execution.ID, ev.StepKey, ev.StartSeq, ev.Reason)
 		},
 		OnStorageUnavailable: func(ev engine.StorageUnavailable) { l.add("storage unavailable") },
 		OnStorageRestored:    func(ev engine.StorageRestored) { l.add("storage restored") },
@@ -300,7 +300,7 @@ func TestUnknownOutcomeIsReportedOnceItIsRecorded(t *testing.T) {
 				mustStart(t, m.engine, wf, "a")
 				defer startRun(t, m.engine)()
 				time.Sleep(leaseTTL)
-				m.log.expect(t, "outcome of a/charge unknown: "+fmt.Errorf("connection reset: %w", sdk.ErrOutcomeUnknown).Error())
+				m.log.expect(t, "outcome of a/charge started at 1 unknown: "+fmt.Errorf("connection reset: %w", sdk.ErrOutcomeUnknown).Error())
 				m.expectTotals(t, engine.Totals{OutcomesUnknown: 1})
 			})
 		})

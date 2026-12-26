@@ -259,7 +259,7 @@ docker compose down -v
 ## Rules that prevent real mistakes
 
 1. **Put every side effect inside a Step.** The workflow function runs again from the top after every wait, retry or crash. Code outside a Step runs again each time. This includes `defer`.
-2. **A Step runs at least once.** If the process dies after the side effect but before the result is saved, the Step runs again. With `sdk.WithAtMostOnce()` it does not. It returns an error that matches `sdk.ErrOutcomeUnknown`, and you must find out what happened. Inside such a Step, wrap any unclear failure, such as a lost connection, in `sdk.ErrOutcomeUnknown`. A plain error means "it surely did not happen".
+2. **A Step runs at least once.** If the process dies after the side effect but before the result is saved, the Step runs again. With `sdk.WithAtMostOnce()` it does not. It returns an error that matches `sdk.ErrOutcomeUnknown`, and you must find out what happened. Inside such a Step, wrap any unclear failure, such as a lost connection, in `sdk.ErrOutcomeUnknown`. A plain error means "it surely did not happen". If the Execution stops there, you can [record the result yourself](#when-an-at-most-once-step-stops-an-execution).
 3. **Send the provider an idempotency key either way.** Build it from `ctx.ExecutionID()`, so that it is the same every time. Refund and release by that key too, and treat "nothing to refund" as success. A stalled worker can still act late, so the provider must refuse a charge whose key was already refunded.
 4. **`Cancel` never compensates.** It stops the Execution and runs no refund. When a customer cancels an order, send a Signal and let the workflow undo its work.
 5. **Call `Step`, `Sleep`, `WaitForEvent` and `Version` only from the goroutine that runs the workflow function.** Never call them inside a Step or from a goroutine that you started.
@@ -274,6 +274,25 @@ Also good to know:
 - **Do not change a workflow that has unfinished Executions** without `sdk.Version`.
 
 The reasons and the edge cases are in [Rules for Workflow Code](./ARCHITECTURE.md#rules-for-workflow-code).
+
+## When an at-most-once Step stops an Execution
+
+If the workflow does not handle `sdk.ErrOutcomeUnknown`, the Execution fails and `client.Retry` refuses to repeat the Step. The error gives the number of the start in question. Ask the provider what happened, then choose:
+
+```go
+err := client.Retry(ctx, execID)
+var unconfirmed *sdk.RepeatNotConfirmedError
+if errors.As(err, &unconfirmed) {
+	if charged {
+		err = sdk.ResolveStep(ctx, client, orderWorkflow, execID, unconfirmed.StartSeq, Receipt{ID: "ch_9"},
+			sdk.WithResolveID("incident-42"), sdk.WithResolveNote("Stripe ch_9, ticket 7"))
+	} else {
+		err = client.Retry(ctx, execID, sdk.WithRetryID("incident-42"), sdk.WithConfirmedRepeat(unconfirmed.StartSeq))
+	}
+}
+```
+
+`sdk.ResolveStep` records the result that you supply, and the workflow continues as if the Step had returned it. A result of the wrong type is rejected before anything changes. Sending the same request again with the same ID is safe. First make sure that the worker that ran the Step is really gone: one that is only stalled can still charge the card late. [The details](./ARCHITECTURE.md#resolving-an-at-most-once-step) cover corrections and callers without the workflow's Go types.
 
 ## Test a workflow
 
@@ -329,7 +348,7 @@ go test ./...
 
   This also deletes their history and Signals. It frees their Idempotency Keys, so the same key then starts a new Execution. A deleted `failed` Execution can no longer be retried.
 - **There is no ready-made metrics adapter.** `Engine.Snapshot()` and `engine.Hooks` give you every signal. [The monitoring guide](./docs/operations/monitoring.md) has the code for Prometheus and suggested alerts. Problems are also logged with `log/slog`.
-- **There is no CLI.** Use `client.GetExecution`, `client.LoadJournal`, `client.Cancel` and `client.Retry`, or read the tables with SQL.
+- **There is no CLI.** Use `client.GetExecution`, `client.LoadJournal`, `client.Cancel`, `client.Retry` and `sdk.ResolveStep`, or read the tables with SQL.
 - **An Execution fails after 10,000 journal events.** This limit and the 256 KB limit [can be changed](./ARCHITECTURE.md#intended-workload).
 - **The connection pool must be large enough.** Use more than twice `engine.Config.MaxConcurrency`, which is 8 by default. That is why the samples set `pool_max_conns=20`.
 - **A rolling deploy should finish within 7.5 minutes** with the default settings. [ADR-0008](./docs/adr/0008-tolerate-mixed-versions-during-deploys.md) explains why.

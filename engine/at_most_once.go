@@ -39,7 +39,7 @@ func (w *WorkflowContext) recordOutcomeUnknown(stepKey string, attempt int, reas
 	ev.Error = recordableText(reason)
 	w.write([]storage.JournalEvent{ev}, nil)
 	w.logger.Error("camille: the outcome of an at-most-once step is unknown, it will not run again", "step", stepKey, "attempt", attempt, "reason", ev.Error)
-	w.turn.worker.observer.outcomeUnknown(OutcomeUnknown{Execution: infoOf(w.exec), StepKey: stepKey, Attempt: attempt, Reason: ev.Error})
+	w.turn.worker.observer.outcomeUnknown(OutcomeUnknown{Execution: infoOf(w.exec), StepKey: stepKey, Attempt: attempt, StartSeq: ev.Seq - 1, Reason: ev.Error})
 	w.stopIfCanceled()
 	return recordedStepError(ev)
 }

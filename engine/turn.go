@@ -165,7 +165,7 @@ func (t *turn) warnAboutAge() {
 
 func lastProgress(exec storage.Execution, journal []storage.JournalEvent) time.Time {
 	for _, ev := range slices.Backward(journal) {
-		if ev.Type != storage.EventRetryMarker {
+		if !ev.Type.RecordedByOperator() {
 			return ev.CreatedAt
 		}
 	}

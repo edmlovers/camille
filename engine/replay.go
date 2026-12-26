@@ -14,6 +14,18 @@ type ReplayResult struct {
 	WorkflowErr error
 }
 
+func newReplayContext(ctx context.Context, exec storage.Execution, journal []storage.JournalEvent, clock storage.Clock, codec Codec) *WorkflowContext {
+	return &WorkflowContext{
+		ctx:        ctx,
+		exec:       exec,
+		journal:    journal,
+		clock:      clock,
+		codec:      codec,
+		logger:     slog.Default(),
+		replayOnly: true,
+	}
+}
+
 func Replay(ctx context.Context, execID string, wf WorkflowFunc, input []byte, journal []storage.JournalEvent, clock storage.Clock, codec Codec) (ReplayResult, error) {
 	if clock == nil {
 		clock = storage.RealClock{}
@@ -22,16 +34,7 @@ func Replay(ctx context.Context, execID string, wf WorkflowFunc, input []byte, j
 		codec = JSONCodec{}
 	}
 
-	wctx := &WorkflowContext{
-		ctx:        ctx,
-		exec:       storage.Execution{ID: execID, Input: input},
-		journal:    journal,
-		clock:      clock,
-		codec:      codec,
-		logger:     slog.Default(),
-		replayOnly: true,
-	}
-
+	wctx := newReplayContext(ctx, storage.Execution{ID: execID, Input: input}, journal, clock, codec)
 	out, wfErr, unwound := wctx.runWorkflow(wf, input)
 	switch v := unwound.(type) {
 	case suspendReplayDone:
