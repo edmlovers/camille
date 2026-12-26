@@ -29,9 +29,18 @@ A step that succeeded but whose result was lost, because it is over the payload 
 
 An ordinary step with a lost result also fails the **Execution** without applying the retry policy or letting the workflow catch it, since running the same code again would usually repeat the side effect and lose the result again. A plain **Retry** does run it again, as an ordinary step promises no more than at-least-once.
 
+## Resolution
+
+When an operator knows that the side effect did happen, neither repeating the step nor leaving the **Execution** stopped is right. A **Resolution** names the start in the same way and supplies the step's result, which is recorded as `step_resolved` and replayed like a completed step.
+
+- It is refused once anything follows the step in the journal, because the workflow has then acted on another outcome.
+- It is final for repeats: no **Retry** can run a resolved start again. The result itself can be replaced until the workflow records its next event, because a caller that has only encoded bytes can supply a value that no worker can decode, and must be able to correct it. The replacement has to name the result it replaces, for the same reason that a confirmation names a start.
+- The store cannot know the step's Go type, so it does not check the result. `sdk.ResolveStep` checks it by replaying the workflow in the caller's process. The alternative, recording a type name with every start, would break when a type is renamed or moved.
+- It does not stop a stalled worker, which can still run the step late. Fencing only keeps that run out of the journal.
+
 ## Consequences
 
-- A **Retry** offers only two choices for an unknown outcome at the end of the journal: repeat the step or leave the **Execution** as it is. It cannot record that the side effect did happen, nor hand the unknown outcome to the workflow again. A workflow that wants to survive an unknown outcome should handle it and go on to another primitive before it can fail; from then on, the outcome is replayed and no retry can repeat the step.
+- An operator has three choices for an unknown outcome at the end of the journal: repeat the step, resolve it, or leave the **Execution** as it is. There is no way to hand the unknown outcome to the workflow again, nor to record that the side effect did not happen without repeating it. A workflow that wants to survive an unknown outcome should handle it and go on to another primitive before it can fail; from then on, the outcome is replayed and no retry can repeat the step.
 - Confirming does not stop the first run. If its worker is only stalled or partitioned, both can take effect.
 - If a worker stalls or loses its **Lease** after its start was acknowledged but before the step runs, another worker can record the outcome as unknown first, and the stalled worker can then still run the step. It runs once at most, but "unknown" does not mean "finished": the side effect may still happen after the workflow has seen the error. Checking the **Lease** again would only make this window smaller. Before repeating the side effect under another step, a workflow should confirm with the external system, ideally with an idempotency key there.
 - The guarantee covers one step call. A workflow that handles the error by calling the step again runs it again.

@@ -31,8 +31,8 @@ func lastJournalSeq(ctx context.Context, tx pgx.Tx, execID string) (int64, error
 
 func journalOutline(ctx context.Context, tx pgx.Tx, execID string) ([]storage.JournalEvent, error) {
 	rows, err := tx.Query(ctx, `
-		SELECT seq, type, step_key, attempt, CASE WHEN type = $2 THEN payload END
-		FROM camille_journal_events WHERE execution_id = $1 ORDER BY seq`, execID, storage.EventRetryMarker)
+		SELECT seq, type, step_key, attempt, CASE WHEN type IN ($2, $3) THEN payload END
+		FROM camille_journal_events WHERE execution_id = $1 ORDER BY seq`, execID, storage.EventRetryMarker, storage.EventStepResolved)
 	if err != nil {
 		return nil, err
 	}

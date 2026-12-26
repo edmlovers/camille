@@ -273,6 +273,36 @@ func atMostOnceIsRepeatedOnlyWithConfirmation(w *world) {
 		storage.EventRetryMarker, storage.EventStepStarted, storage.EventStepCompleted)
 }
 
+func atMostOnceIsResolvedWhileItsWorkerIsStalled(w *world) {
+	effects := &sideEffects{}
+	step := w.blockingStep()
+	stalled, successor := w.worker("stalled"), w.worker("successor")
+	wf := payment(effects, func(ctx context.Context) (string, error) {
+		_, _ = step.runIgnoringCancellation(ctx)
+		return "charged late", nil
+	})
+	sdk.Register(stalled.engine, wf)
+	stalled.start()
+	startAs(w, wf, "payment-1", struct{}{}, sdk.WithMaxAttempts(1))
+	w.awaitClosed("the step to start", step.started)
+	partition := stalled.faults.StartOutage()
+	sdk.Register(successor.engine, wf)
+	successor.start()
+	w.awaitStatus("payment-1", storage.StatusFailed)
+	w.expectJournal("payment-1", storage.EventStepStarted)
+
+	successor.faults.DropResponse(storagetest.Target{Method: storagetest.MethodRetryExecution, Times: 2})
+	if err := sdk.ResolveStep(context.Background(), successor.client, wf, "payment-1", 1, "charged"); err != nil {
+		w.t.Fatalf("ResolveStep: %v", err)
+	}
+	events := []storage.EventType{storage.EventStepStarted, storage.EventRetryMarker, storage.EventStepResolved}
+	w.expectPayment("payment-1", effects, 1, "charged", events...)
+	step.release()
+	partition.Release()
+	time.Sleep(2 * w.ttl)
+	w.expectPayment("payment-1", effects, 1, "charged", events...)
+}
+
 func (w *world) expectStartsCoverSideEffects(execID, stepKey string, effects *sideEffects) (unknown bool) {
 	w.t.Helper()
 	starts := 0

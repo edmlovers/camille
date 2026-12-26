@@ -10,6 +10,7 @@ import (
 type RetryRequest struct {
 	ID             string
 	ConfirmedStart int64
+	Resolution     *StepResolution
 }
 
 type RepeatNotConfirmedError struct {
@@ -31,20 +32,36 @@ func (e *RepeatNotConfirmedError) Error() string {
 
 func (e *RepeatNotConfirmedError) Unwrap() error { return ErrInvalidTransition }
 
-type retryConfirmation struct {
-	ConfirmedStart int64 `json:"confirmed_start"`
+type retryDecision struct {
+	ConfirmedStart int64  `json:"confirmed_start,omitempty"`
+	ResolvedStart  int64  `json:"resolved_start,omitempty"`
+	ReplacedResult int64  `json:"replaced_result,omitempty"`
+	Note           string `json:"note,omitempty"`
 }
 
 func (t EventType) RepeatNeedsConfirmation() bool {
 	return t == EventStepOutcomeUnknown || t == EventStepResultLost
 }
 
-func (ev JournalEvent) ConfirmedStart() int64 {
-	var confirmation retryConfirmation
-	if ev.Type != EventRetryMarker || json.Unmarshal(ev.Payload, &confirmation) != nil {
-		return 0
+func (ev JournalEvent) retryDecision() retryDecision {
+	var decision retryDecision
+	if ev.Type != EventRetryMarker || json.Unmarshal(ev.Payload, &decision) != nil {
+		return retryDecision{}
 	}
-	return confirmation.ConfirmedStart
+	return decision
+}
+
+func (ev JournalEvent) ConfirmedStart() int64 { return ev.retryDecision().ConfirmedStart }
+
+func (ev JournalEvent) ResolvedStart() int64 { return ev.retryDecision().ResolvedStart }
+
+func (ev JournalEvent) ResolutionNote() string { return ev.retryDecision().Note }
+
+func (r RetryRequest) decision() retryDecision {
+	if r.Resolution == nil {
+		return retryDecision{ConfirmedStart: r.ConfirmedStart}
+	}
+	return retryDecision{ResolvedStart: r.Resolution.Start, ReplacedResult: r.Resolution.Replaces, Note: r.Resolution.Note}
 }
 
 func (r RetryRequest) Validate(execID string) error {
@@ -54,34 +71,46 @@ func (r RetryRequest) Validate(execID string) error {
 	if r.ConfirmedStart < 0 {
 		return fmt.Errorf("%w: a confirmed start must be a journal sequence, got %d", ErrInvalidTransition, r.ConfirmedStart)
 	}
+	if err := r.validateResolution(); err != nil {
+		return err
+	}
 	return validateNames(callerName{NameExecutionID, execID}, callerName{NameRetryID, r.ID})
 }
 
-func (r RetryRequest) Resolve(execID string, status ExecutionStatus, journal []JournalEvent, now time.Time) (marker JournalEvent, alreadyApplied bool, err error) {
-	for _, ev := range journal {
-		if ev.Type != EventRetryMarker || ev.StepKey != r.ID {
-			continue
+func (r RetryRequest) Resolve(execID string, status ExecutionStatus, journal []JournalEvent, now time.Time) (added []JournalEvent, alreadyApplied bool, err error) {
+	for i, ev := range journal {
+		if ev.Type == EventRetryMarker && ev.StepKey == r.ID {
+			return nil, true, r.requireSame(journal[i:])
 		}
-		if ev.ConfirmedStart() != r.ConfirmedStart {
-			return JournalEvent{}, false, fmt.Errorf("%w: retry %q was already applied with confirmed start %d, not %d", ErrInvalidTransition, r.ID, ev.ConfirmedStart(), r.ConfirmedStart)
-		}
-		return JournalEvent{}, true, nil
 	}
 	if status != StatusFailed && status != StatusCanceled {
-		return JournalEvent{}, false, fmt.Errorf("%w: can only retry failed or canceled executions (current status: %s)", ErrInvalidTransition, status)
-	}
-	if err := r.checkRepeat(execID, journal); err != nil {
-		return JournalEvent{}, false, err
+		return nil, false, fmt.Errorf("%w: can only retry or resolve failed or canceled executions (current status: %s)", ErrInvalidTransition, status)
 	}
 
-	marker = JournalEvent{ExecutionID: execID, Seq: 1, Type: EventRetryMarker, StepKey: r.ID, CreatedAt: now}
+	marker := JournalEvent{ExecutionID: execID, Seq: 1, Type: EventRetryMarker, StepKey: r.ID, CreatedAt: now}
 	if len(journal) > 0 {
 		marker.Seq = journal[len(journal)-1].Seq + 1
 	}
-	if r.ConfirmedStart > 0 {
-		marker.Payload, _ = json.Marshal(retryConfirmation{ConfirmedStart: r.ConfirmedStart})
+	if decision := r.decision(); decision != (retryDecision{}) {
+		marker.Payload, _ = json.Marshal(decision)
 	}
-	return marker, false, nil
+	if r.Resolution == nil {
+		return []JournalEvent{marker}, false, r.checkRepeat(execID, journal)
+	}
+	resolved, err := r.Resolution.resolve(execID, journal)
+	resolved.Seq, resolved.CreatedAt = marker.Seq+1, now
+	return []JournalEvent{marker, resolved}, false, err
+}
+
+func (r RetryRequest) requireSame(applied []JournalEvent) error {
+	decided, requested := applied[0].retryDecision(), r.decision()
+	if decided != requested {
+		return fmt.Errorf("%w: retry ID %q was already applied with the decision %+v, not %+v", ErrInvalidTransition, r.ID, decided, requested)
+	}
+	if r.Resolution != nil && (len(applied) < 2 || applied[1].Type != EventStepResolved || !samePayload(applied[1].Payload, r.Resolution.Result)) {
+		return fmt.Errorf("%w: retry ID %q was already applied with another result", ErrInvalidTransition, r.ID)
+	}
+	return nil
 }
 
 func (r RetryRequest) checkRepeat(execID string, journal []JournalEvent) error {

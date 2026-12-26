@@ -59,6 +59,7 @@ func RunAtMostOnce(t *testing.T, backend Backend) {
 	backend.run(t, "AtMostOnceIsUnknownAfterShutdown", atMostOnceIsUnknownAfterShutdown)
 	backend.run(t, "AtMostOnceDoesNotRunWhenShutdownInterruptsItsStart", atMostOnceDoesNotRunWhenShutdownInterruptsItsStart)
 	backend.run(t, "AtMostOnceIsRepeatedOnlyWithConfirmation", atMostOnceIsRepeatedOnlyWithConfirmation)
+	backend.run(t, "AtMostOnceIsResolvedWhileItsWorkerIsStalled", atMostOnceIsResolvedWhileItsWorkerIsStalled)
 	backend.run(t, "AtMostOnceDoesNotStartOnceCancelHasReturned", nothingStartsOnceCancelHasReturned(sdk.WithAtMostOnce()))
 	backend.run(t, "AtMostOnceRunsOnceWhenAnEarlierTurnEndsLate", lateTurnEndKeepsNewerClaim(sdk.WithAtMostOnce()))
 

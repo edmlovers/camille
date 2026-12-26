@@ -110,6 +110,9 @@ func runNameCases(t *testing.T, newStore Factory, baseTime time.Time) {
 		"RetryExecution/ID": func(store storage.Store, _ storage.Execution, name string) error {
 			return store.RetryExecution(ctx, "exec", storage.RetryRequest{ID: name})
 		},
+		"RetryExecution/ResolutionNote": func(store storage.Store, _ storage.Execution, name string) error {
+			return store.RetryExecution(ctx, "exec", storage.RetryRequest{ID: "r", Resolution: &storage.StepResolution{Start: 1, Note: name}})
+		},
 		"GetExecution/ID": func(store storage.Store, _ storage.Execution, name string) error {
 			_, err := store.GetExecution(ctx, name)
 			return err

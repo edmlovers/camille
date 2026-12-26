@@ -226,6 +226,23 @@ func TestRetryIsAtomic(t *testing.T) {
 	}
 }
 
+func TestResolutionIsAtomic(t *testing.T) {
+	t.Parallel()
+	pool := postgrestest.NewPool(t)
+	store := postgrestest.NewStoreOn(t, pool, fixedClock(baseTime))
+	want := mustCreate(t, store, storage.Execution{ID: "exec", Status: storage.StatusFailed, Error: "boom"})
+	mustExec(t, pool, `
+		INSERT INTO camille_journal_events (execution_id, seq, type, step_key, attempt, error, created_at)
+		VALUES ('exec', 1, 'step_started', 'charge', 1, '', $1)`, baseTime)
+	mustExec(t, pool, `ALTER TABLE camille_journal_events ADD CONSTRAINT no_result CHECK (type <> 'step_resolved')`)
+	request := storage.RetryRequest{ID: "resolve", Resolution: &storage.StepResolution{Start: 1, Result: []byte(`"paid"`)}}
+	if err := store.RetryExecution(context.Background(), "exec", request); err == nil {
+		t.Fatal("expected the rejected result to fail the resolution")
+	}
+	expectExecution(t, mustGet(t, store, "exec"), want)
+	expectJournal(t, store, "exec", storage.JournalEvent{ExecutionID: "exec", Seq: 1, Type: storage.EventStepStarted, StepKey: "charge", Attempt: 1, CreatedAt: baseTime})
+}
+
 func rejectWrites(t *testing.T, pool *pgxpool.Pool, table string, sqlState string) {
 	t.Helper()
 	mustExec(t, pool, `CREATE FUNCTION reject_write() RETURNS trigger LANGUAGE plpgsql AS $$
