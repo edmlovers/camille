@@ -19,8 +19,10 @@ type (
 	ResultLostError      = engine.ResultLostError
 	PayloadTooLargeError = engine.PayloadTooLargeError
 	JournalTooLongError  = engine.JournalTooLongError
+	ResultTypeError      = engine.ResultTypeError
 
 	RepeatNotConfirmedError = storage.RepeatNotConfirmedError
+	ResolutionRejectedError = storage.ResolutionRejectedError
 	WorkflowConflictError   = storage.WorkflowConflictError
 	SignalConflictError     = storage.SignalConflictError
 	InvalidNameError        = storage.InvalidNameError

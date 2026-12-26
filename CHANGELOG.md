@@ -6,6 +6,21 @@
 - Every change to the database schema comes with a migration, which `Store.Migrate` applies.
 - API stability is promised from v1.0.
 
+## Unreleased
+
+### Added
+
+- `sdk.ResolveStep` and `client.ResolveStepEncoded` record that an at-most-once Step did happen, with a result that you supply, so that a stopped Execution continues without repeating it. The journal shows the decision as `step_resolved`, with an optional note.
+
+### Changed
+
+- For storage backends: `storage.RetryRequest` has a new field, `Resolution`, and `RetryRequest.Resolve` returns a list of events to append instead of one marker. `Resolve` also needs the payload of `step_resolved` events.
+
+### Upgrading
+
+- There is no schema change, and journals from v0.1.0-beta.1 replay as before.
+- Upgrade all workers before you resolve a Step. A v0.1.0-beta.1 worker never runs a resolved Step, but it releases the Execution as a mismatch, which can fail it after `MaxAttempts`. `client.Retry` then continues it.
+
 ## v0.1.0-beta.1
 
 The first public beta.

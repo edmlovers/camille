@@ -109,7 +109,7 @@ func (s *operationSource) next() operation {
 	ctx := context.Background()
 	id := s.executionID()
 	queue := pick(s.random, "", storage.DefaultQueue, "other")
-	switch s.random.IntN(16) {
+	switch s.random.IntN(20) {
 	case 0, 1:
 		exec := storage.Execution{
 			ID: id, Queue: queue, WorkflowName: pick(s.random, "a", "b", ""), MaxAttempts: s.random.IntN(4), WakeupAt: s.optionalTime(),
@@ -153,17 +153,40 @@ func (s *operationSource) next() operation {
 		}}
 	default:
 		retry := storage.RetryRequest{ID: pick(s.random, "", "r1", "r2", "r3", "r4", "r5", "r6"), ConfirmedStart: int64(s.random.IntN(4))}
-		return operation{fmt.Sprintf("RetryExecution(%s, %+v)", id, retry), func(store storage.Store) (any, error) {
+		if s.random.IntN(4) > 0 {
+			id, retry = s.resolution(retry.ID)
+		}
+		return operation{fmt.Sprintf("RetryExecution(%s, %+v, resolution %+v)", id, retry, retry.Resolution), func(store storage.Store) (any, error) {
 			return nil, store.RetryExecution(ctx, id, retry)
 		}}
 	}
 }
 
+func (s *operationSource) resolution(retryID string) (execID string, resolution storage.RetryRequest) {
+	ctx := context.Background()
+	open := &storage.ResolutionRejectedError{ExecutionID: s.executionID(), StartSeq: 1}
+	executions, _ := s.model.ListExecutions(ctx, storage.ListExecutionsFilter{})
+	for _, exec := range executions {
+		journal, _ := s.model.LoadJournal(ctx, exec.ID)
+		_, _, err := storage.RetryRequest{Resolution: &storage.StepResolution{}}.Resolve(exec.ID, exec.Status, journal, s.clock.Now())
+		if errors.As(err, &open) && s.random.IntN(2) == 0 {
+			break
+		}
+	}
+	s.issued++
+	return open.ExecutionID, storage.RetryRequest{ID: pick(s.random, retryID, fmt.Sprintf("resolve-%d", s.issued)), Resolution: &storage.StepResolution{
+		Start: pick(s.random, open.StartSeq, open.StartSeq, open.StartSeq+1), Replaces: pick(s.random, open.ResolvedSeq, open.ResolvedSeq, 0),
+		Result: s.optionalBytes(), Note: pick(s.random, "", "ticket"),
+	}}
+}
+
 func errorClasses(err error) []any {
 	var unconfirmed *storage.RepeatNotConfirmedError
 	errors.As(err, &unconfirmed)
+	var unresolved *storage.ResolutionRejectedError
+	errors.As(err, &unresolved)
 	return []any{
-		unconfirmed,
+		unconfirmed, unresolved,
 		err == nil, errors.Is(err, storage.ErrNotFound), errors.Is(err, storage.ErrStaleLease), errors.Is(err, storage.ErrExecutionCanceled),
 		errors.Is(err, storage.ErrExecutionFinished), errors.Is(err, storage.ErrPermanent), errors.Is(err, storage.ErrInvalidTransition),
 	}

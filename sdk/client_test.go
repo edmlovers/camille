@@ -125,6 +125,9 @@ func TestClientCallsGiveUpDuringAnOutage(t *testing.T) {
 		"Retry": func(ctx context.Context, client *sdk.Client) error {
 			return client.Retry(ctx, "any")
 		},
+		"ResolveStepEncoded": func(ctx context.Context, client *sdk.Client) error {
+			return client.ResolveStepEncoded(ctx, "any", 1, []byte("1"))
+		},
 	}
 	faultsByName := map[string]func(*storagetest.FaultyStore){
 		"Rejecting": func(faults *storagetest.FaultyStore) { faults.StartOutage() },
@@ -207,6 +210,13 @@ func TestClientRejectsInvalidNamesWithoutCallingStorage(t *testing.T) {
 		"SignaledExecution": func(client *sdk.Client) error { return sdk.Signal(ctx, client, bad, "s", "go", 1) },
 		"RetryID":           func(client *sdk.Client) error { return client.Retry(ctx, "exec", sdk.WithRetryID(bad)) },
 		"RetriedExecution":  func(client *sdk.Client) error { return client.Retry(ctx, bad) },
+		"ResolveID": func(client *sdk.Client) error {
+			return sdk.ResolveStep(ctx, client, greeting, "exec", 1, "paid", sdk.WithResolveID(bad))
+		},
+		"ResolveNote": func(client *sdk.Client) error {
+			return client.ResolveStepEncoded(ctx, "exec", 1, []byte("1"), sdk.WithResolveNote(bad))
+		},
+		"ResolvedExecution": func(client *sdk.Client) error { return sdk.ResolveStep(ctx, client, greeting, bad, 1, "paid") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			withFaultyClient(t, func(t *testing.T, faults *storagetest.FaultyStore, _ storage.Store, client *sdk.Client) {

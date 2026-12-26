@@ -211,6 +211,11 @@ func (s *Store) RetryExecution(ctx context.Context, execID string, retry storage
 	if err := retry.Validate(execID); err != nil {
 		return describe("retry execution", err)
 	}
+	if retry.Resolution != nil {
+		if err := checkPayloadSize(retry.Resolution.Result); err != nil {
+			return describe("retry execution", err)
+		}
+	}
 	return s.inTx(ctx, "retry execution", func(tx pgx.Tx) error {
 		exec, err := lockExecution(ctx, tx, execID)
 		if err != nil {
@@ -221,12 +226,14 @@ func (s *Store) RetryExecution(ctx context.Context, execID string, retry storage
 			return err
 		}
 		now := s.now()
-		marker, alreadyApplied, err := retry.Resolve(execID, exec.Status, outline, now)
+		added, alreadyApplied, err := retry.Resolve(execID, exec.Status, outline, now)
 		if err != nil || alreadyApplied {
 			return err
 		}
-		if err := insertJournalEvent(ctx, tx, marker); err != nil {
-			return err
+		for _, ev := range added {
+			if err := insertJournalEvent(ctx, tx, ev); err != nil {
+				return err
+			}
 		}
 		_, err = tx.Exec(ctx, `
 			UPDATE camille_executions

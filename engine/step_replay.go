@@ -26,6 +26,9 @@ func (w *WorkflowContext) replayStep(stepKey string, opts StepOptions) recordedS
 			start = w.replayStepStart(stepKey)
 		}
 		if start.Seq > 0 {
+			if resolved, found := w.passResolutions(stepKey); found {
+				return resolved
+			}
 			if _, confirmed := w.passRetryMarkers(start.Seq); confirmed {
 				attempt, resumed = 0, true
 				continue
@@ -48,6 +51,11 @@ func (w *WorkflowContext) replayStep(stepKey string, opts StepOptions) recordedS
 		if ev.Type == storage.EventStepRetryScheduled {
 			attempt, resumed = ev.Attempt, true
 			continue
+		}
+		if start.Seq > 0 && ev.Type.RepeatNeedsConfirmation() {
+			if resolved, found := w.passResolutions(stepKey); found {
+				return resolved
+			}
 		}
 
 		retried, confirmed := w.passRetryMarkers(start.Seq)
@@ -97,6 +105,20 @@ func (w *WorkflowContext) passRetryMarkers(startSeq int64) (retried, confirmed b
 		w.cursor++
 	}
 	return retried, confirmed
+}
+
+func (w *WorkflowContext) passResolutions(stepKey string) (resolved recordedStep, found bool) {
+	for i := w.cursor; i < len(w.journal); i++ {
+		switch ev := w.journal[i]; {
+		case ev.Type == storage.EventRetryMarker:
+		case ev.Type == storage.EventStepResolved && ev.StepKey == stepKey:
+			resolved, found = recordedStep{settled: true, payload: ev.Payload}, true
+			w.cursor = i + 1
+		default:
+			return resolved, found
+		}
+	}
+	return resolved, found
 }
 
 func (w *WorkflowContext) replayStepStart(stepKey string) storage.JournalEvent {
