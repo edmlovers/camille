@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math"
 	"runtime"
 	"slices"
@@ -13,7 +12,6 @@ import (
 	"time"
 
 	"github.com/edmlovers/camille/durabletest"
-	"github.com/edmlovers/camille/engine"
 	"github.com/edmlovers/camille/sdk"
 	"github.com/edmlovers/camille/storage"
 )
@@ -243,50 +241,32 @@ func TestLostChargeWithADeferredStepStillNeedsConfirmation(t *testing.T) {
 	}
 }
 
-type panickingHook struct{ engine.NopHooks }
-
-func (panickingHook) OnStepEnd(_ context.Context, _ string, stepKey string, _ int, _ time.Duration, _ error) {
-	if stepKey == "charge" {
-		panic("bug in hook")
-	}
-}
-
 func TestDeferredStepDoesNotRunAfterAStepThatNeverReported(t *testing.T) {
-	for name, tc := range map[string]struct {
-		hooks  engine.Hooks
-		charge func()
-		status storage.ExecutionStatus
-	}{
-		"GoroutineExit": {engine.NopHooks{}, runtime.Goexit, storage.StatusRunning},
-		"HookPanic":     {panickingHook{}, func() {}, storage.StatusFailed},
-	} {
-		for kind, opts := range map[string][]sdk.StepOption{"Ordinary": nil, "AtMostOnce": {sdk.WithAtMostOnce()}} {
-			t.Run(name+"/"+kind, func(t *testing.T) {
-				h := durabletest.New(t)
-				eng := engine.NewEmbedded(h.Store, engine.Config{Clock: h.Clock, Hooks: tc.hooks, Logger: slog.New(slog.DiscardHandler)})
-				cleanups := 0
-				wf := sdk.NewWorkflow("silent", func(ctx *sdk.Context, _ struct{}) (string, error) {
-					defer func() {
-						_, _ = sdk.Step(ctx, "cleanup", func(context.Context) (int, error) { cleanups++; return 1, nil })
-					}()
-					return sdk.Step(ctx, "charge", func(context.Context) (string, error) { tc.charge(); return "charged", nil }, opts...)
-				})
-				sdk.Register(eng, wf)
-				handle := durabletest.Start(h, wf, struct{}{})
-				if n, err := eng.ProcessOnce(context.Background(), 1); n != 1 || err != nil {
-					t.Fatalf("ProcessOnce: n=%d err=%v", n, err)
-				}
-				expectStatus(t, h, handle.ID, tc.status)
-				var want []storage.EventType
-				if opts != nil {
-					want = append(want, storage.EventStepStarted)
-				}
-				expectEvents(t, h, handle.ID, want...)
-				if cleanups != 0 {
-					t.Fatalf("the cleanup ran %d times", cleanups)
-				}
+	for kind, opts := range map[string][]sdk.StepOption{"Ordinary": nil, "AtMostOnce": {sdk.WithAtMostOnce()}} {
+		t.Run(kind, func(t *testing.T) {
+			h := durabletest.New(t)
+			cleanups := 0
+			wf := sdk.NewWorkflow("silent", func(ctx *sdk.Context, _ struct{}) (string, error) {
+				defer func() {
+					_, _ = sdk.Step(ctx, "cleanup", func(context.Context) (int, error) { cleanups++; return 1, nil })
+				}()
+				return sdk.Step(ctx, "charge", func(context.Context) (string, error) { runtime.Goexit(); return "charged", nil }, opts...)
 			})
-		}
+			durabletest.Register(h, wf)
+			handle := durabletest.Start(h, wf, struct{}{})
+			if n, err := h.Engine.ProcessOnce(context.Background(), 1); n != 1 || err != nil {
+				t.Fatalf("ProcessOnce: n=%d err=%v", n, err)
+			}
+			expectStatus(t, h, handle.ID, storage.StatusRunning)
+			var want []storage.EventType
+			if opts != nil {
+				want = append(want, storage.EventStepStarted)
+			}
+			expectEvents(t, h, handle.ID, want...)
+			if cleanups != 0 {
+				t.Fatalf("the cleanup ran %d times", cleanups)
+			}
+		})
 	}
 }
 

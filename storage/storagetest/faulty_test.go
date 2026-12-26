@@ -360,6 +360,7 @@ func callEveryMethod(ctx context.Context, store storage.Store) map[storagetest.M
 	_, errs[storagetest.MethodGetExecution] = store.GetExecution(ctx, "a")
 	_, errs[storagetest.MethodLoadJournal] = store.LoadJournal(ctx, "a")
 	_, errs[storagetest.MethodListExecutions] = store.ListExecutions(ctx, storage.ListExecutionsFilter{})
+	_, errs[storagetest.MethodMeasureBacklog] = store.MeasureBacklog(ctx, "", 1)
 	return errs
 }
 
@@ -392,7 +393,7 @@ func TestWriteOutageFailsOnlyWritesUntilReleased(t *testing.T) {
 
 	for method, err := range callEveryMethod(ctx, f.faulty) {
 		switch method {
-		case storagetest.MethodGetExecution, storagetest.MethodLoadJournal, storagetest.MethodListExecutions, storagetest.MethodListUnconsumedSignals:
+		case storagetest.MethodGetExecution, storagetest.MethodLoadJournal, storagetest.MethodListExecutions, storagetest.MethodListUnconsumedSignals, storagetest.MethodMeasureBacklog:
 			expectSuccess(t, err)
 		default:
 			expectTransient(t, err)

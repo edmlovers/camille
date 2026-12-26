@@ -20,7 +20,7 @@ func TestUnsettledClaimIsForgottenOnlyOnceItsLeaseIsGone(t *testing.T) {
 		faults := storagetest.NewFaultyStore(memory.New(storage.RealClock{}))
 		cfg := (&Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))}).withDefaults()
 		held := &heldLeases{claims: make(map[string]heldClaim)}
-		p := &poller{storage: newWorkerStorage(protocol.NewInProcessTransport(faults, nil), cfg), held: held, logger: cfg.Logger}
+		p := &poller{storage: newWorkerStorage(protocol.NewInProcessTransport(faults, nil), cfg, &observer{totals: &totals{}}), held: held, logger: cfg.Logger}
 		if _, _, err := faults.CreateExecution(ctx, storage.Execution{ID: "exec", WorkflowName: "wf"}); err != nil {
 			t.Fatal(err)
 		}
@@ -42,8 +42,8 @@ func TestUnsettledClaimIsForgottenOnlyOnceItsLeaseIsGone(t *testing.T) {
 			t.Fatalf("an ended claim that is still leased could be dispatched again: %d err=%v", len(again), err)
 		}
 
-		if n, err := faults.RecoverExpired(ctx, storage.DefaultQueue, 1); n != 1 || err != nil {
-			t.Fatalf("RecoverExpired: n=%d err=%v", n, err)
+		if recovered, err := faults.RecoverExpired(ctx, storage.DefaultQueue, 1); len(recovered) != 1 || err != nil {
+			t.Fatalf("RecoverExpired: recovered %+v err=%v", recovered, err)
 		}
 		outage := faults.Fail(storagetest.Target{Method: storagetest.MethodGetExecution})
 		cleanUp()

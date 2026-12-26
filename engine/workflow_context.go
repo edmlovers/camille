@@ -37,7 +37,6 @@ type WorkflowContext struct {
 	clock      storage.Clock
 	codec      Codec
 	logger     *slog.Logger
-	hooks      Hooks
 	limits     Limits
 	replayOnly bool
 	versions   map[string]decidedVersion

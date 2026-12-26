@@ -99,7 +99,7 @@ func (t *InProcessTransport) ClaimExecutions(ctx context.Context, leaseOwner str
 	return t.store.ClaimExecutions(ctx, leaseOwner, queue, workflowNames, leaseTTL, limit)
 }
 
-func (t *InProcessTransport) RecoverExpired(ctx context.Context, queue string, limit int) (int, error) {
+func (t *InProcessTransport) RecoverExpired(ctx context.Context, queue string, limit int) ([]storage.RecoveredExecution, error) {
 	return t.store.RecoverExpired(ctx, queue, limit)
 }
 
@@ -163,4 +163,8 @@ func (t *InProcessTransport) LoadJournal(ctx context.Context, execID string) ([]
 
 func (t *InProcessTransport) ListExecutions(ctx context.Context, filter storage.ListExecutionsFilter) ([]storage.Execution, error) {
 	return t.store.ListExecutions(ctx, filter)
+}
+
+func (t *InProcessTransport) MeasureBacklog(ctx context.Context, queue string, limit int) ([]storage.WorkflowBacklog, error) {
+	return t.store.MeasureBacklog(ctx, queue, limit)
 }

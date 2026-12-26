@@ -50,6 +50,13 @@ func (e Execution) IsLeasedUnder(leaseToken int64) bool {
 	return e.Status == StatusRunning && e.LeaseToken == leaseToken
 }
 
+func (e Execution) ReadySince() time.Time {
+	if e.WakeupAt != nil {
+		return *e.WakeupAt
+	}
+	return e.UpdatedAt
+}
+
 func (e Execution) attemptsExhausted() bool {
 	return e.MaxAttempts > 0 && e.Attempt >= e.MaxAttempts
 }
@@ -100,6 +107,19 @@ type ClaimedExecution struct {
 	Execution Execution
 }
 
+type RecoveredExecution struct {
+	ID           string
+	WorkflowName string
+	Status       ExecutionStatus
+	Attempt      int
+}
+
+type WorkflowBacklog struct {
+	WorkflowName     string
+	Ready            int
+	OldestReadySince time.Time
+}
+
 type SignalConsumption struct {
 	ID  string
 	Seq int64
@@ -146,7 +166,7 @@ type Store interface {
 
 	ClaimExecutions(ctx context.Context, leaseOwner string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]ClaimedExecution, error)
 
-	RecoverExpired(ctx context.Context, queue string, limit int) (recovered int, err error)
+	RecoverExpired(ctx context.Context, queue string, limit int) ([]RecoveredExecution, error)
 
 	RenewLease(ctx context.Context, execID string, leaseToken int64, leaseTTL time.Duration) error
 
@@ -165,4 +185,6 @@ type Store interface {
 	LoadJournal(ctx context.Context, execID string) ([]JournalEvent, error)
 
 	ListExecutions(ctx context.Context, filter ListExecutionsFilter) ([]Execution, error)
+
+	MeasureBacklog(ctx context.Context, queue string, limit int) ([]WorkflowBacklog, error)
 }

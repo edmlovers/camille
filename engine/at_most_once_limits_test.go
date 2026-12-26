@@ -155,8 +155,8 @@ func TestOversizedAtMostOnceResultAfterLeaseLossIsUnknown(t *testing.T) {
 		calls := 0
 		wf := handlesUnknown(&calls, func(stepCtx context.Context) (string, error) {
 			h.Clock.Advance(leaseTTL)
-			if n, err := h.Store.RecoverExpired(context.Background(), storage.DefaultQueue, 1); n != 1 || err != nil {
-				t.Errorf("RecoverExpired: n=%d err=%v", n, err)
+			if recovered, err := h.Store.RecoverExpired(context.Background(), storage.DefaultQueue, 1); len(recovered) != 1 || err != nil {
+				t.Errorf("RecoverExpired: recovered %+v err=%v", recovered, err)
 			}
 			<-stepCtx.Done()
 			return jsonOfSize(11), nil

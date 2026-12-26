@@ -101,6 +101,19 @@ The Heartbeater counts a lease's age from when the claim or the last accepted ex
 
 A lost lease or a cancellation cancels the active step's context, but never a pending commit: only the store's answer settles it. The Recoverer counts only acknowledged writes as a sign that storage works: a commit, a renewal, or a claim or recovery that changed something. Reads and empty calls prove nothing (ADR-0005). If the last such write was sent more than `leaseTTL / 12` ago, it calls `Probe`, so an idle or fully occupied worker still notices an outage within `leaseTTL / 3`.
 
+### Observability
+
+Core packages have no metrics dependency. A worker offers two views of itself, described for operators in `docs/operations/monitoring.md`:
+
+- **`Engine.Snapshot()`** computes gauges from the components' own state at the moment of the call, and reads totals from counters that are updated where the event happens. It never calls the store, so it is correct during an outage.
+- **`engine.Hooks`** is a struct of optional functions, so that a new event does not break existing code. All events go through one buffer for activity (turns and steps) and one for incidents, 1,024 events each, to a single goroutine. A component never waits for a hook: when a buffer is full, the event is dropped and counted. A panic in a hook is contained there.
+
+Storage counts as unavailable for an operator when writes have failed for more than `leaseTTL / 3` without one success. A gap without failed writes, as at a worker that drains and no longer probes, is not an outage.
+
+A lost lease is reported when the store refuses a renewal, unless the turn has already sent the commit that releases the lease: that commit may be the reason for the refusal, so its own answer decides.
+
+A sixth loop measures the backlog of the worker's queue every `BacklogInterval` (30 s). It is separate from the Poller and the Recoverer, so a slow measurement delays neither.
+
 ### Turn-Based Journal Replay
 1. A worker claims a ready execution (`ClaimExecutions`) and receives an incremented `LeaseToken` (fencing token).
 2. The worker loads the append-only `JournalEvent` list and replays the workflow function:
@@ -277,7 +290,7 @@ Core methods:
 - `Probe(ctx) error`: succeeds only if storage durably accepted a write, and changes no execution
 - `CreateExecution(ctx, exec) (stored Execution, created bool, err error)`: create-if-absent on the execution ID
 - `ClaimExecutions(ctx, leaseOwner, queue, workflowNames, leaseTTL, limit) ([]ClaimedExecution, error)`: ready executions of registered workflows only
-- `RecoverExpired(ctx, queue, limit) (recovered int, err error)`: expired leases only
+- `RecoverExpired(ctx, queue, limit) ([]RecoveredExecution, error)`: expired leases only; reports the new status of each execution
 - `RenewLease(ctx, execID, leaseToken, leaseTTL) error`
 - `CommitTurn(ctx, req CommitTurnRequest) (CommitTurnResult, error)`: idempotent per `CommitID`
 - `DeliverSignal(ctx, execID, signal) error`
@@ -287,11 +300,13 @@ Core methods:
 - `GetExecution(ctx, execID) (Execution, error)`
 - `LoadJournal(ctx, execID) ([]JournalEvent, error)`
 - `ListExecutions(ctx, filter) ([]Execution, error)`
+- `MeasureBacklog(ctx, queue, limit) ([]WorkflowBacklog, error)`: ready executions per workflow name, registered or not
 
 Contract rules every backend must follow:
 
-- **Reads**: `GetExecution`, `LoadJournal`, and `ListUnconsumedSignals` are strongly consistent. Only discovery (`ClaimExecutions`, `RecoverExpired`, `ListExecutions`) may work from stale candidates, and each claim or recovery is still a conditional write.
+- **Reads**: `GetExecution`, `LoadJournal`, and `ListUnconsumedSignals` are strongly consistent. Only discovery (`ClaimExecutions`, `RecoverExpired`, `ListExecutions`, `MeasureBacklog`) may work from stale candidates, and each claim or recovery is still a conditional write.
 - **Identity**: a caller supplies either an execution ID or an idempotency key, never both. Backends call `Execution.WithResolvedIdentity`, which rejects invalid combinations and derives the ID as a SHA-256 over the length-prefixed queue followed by the key.
+- **Backlog**: `MeasureBacklog` counts what `ClaimExecutions` could claim if every workflow were registered, stops at `limit` per workflow, and leaves out workflows without ready executions. `OldestReadySince` is `Execution.ReadySince` of the oldest counted one: its `WakeupAt`, or else its `UpdatedAt`. Do not index `UpdatedAt` for this: every lease renewal changes it, and in PostgreSQL that would make each renewal update all indexes.
 - **Commit validation**: backends call `CommitTurnRequest.Validate` first. A `CommitID` is required, `KeepLease` is set exactly when the new status is `running`, and `CountAttempt` is allowed only on a release to `pending` without journal events.
 - **Names**: backends reject every invalid name with a `*InvalidNameError`, on reads too, by calling the shared validation (`WithResolvedIdentity`, the `Validate` methods, `ValidateClaim`, `ValidateSignalQuery`, `ValidateName`) before anything else.
 - **Existing identity**: when the execution already exists, `CreateExecution` calls `Execution.RequireSameWorkflowAndQueue` and returns its `*WorkflowConflictError`, which is permanent and names both workflows and queues. With the same workflow and queue it returns the existing execution, whatever the input.
@@ -378,7 +393,7 @@ Contract rules every backend must follow:
 - **Buffered Signal Inbox**: `WaitForEvent` consumes signals FIFO per `(ExecutionID, Name)` even if delivered before the workflow parks, marking `ConsumedSeq` on consumption, with optional timeout returning `ErrTimeout`. Without a timeout it waits without limit; a timeout of zero or less takes a buffered signal or times out at once.
 - **`Version` Primitive**: Temporal-style `Version(ctx, changeID, minSupported, maxSupported) int` with one value per change ID and execution, recorded in the journal and validated against `[minSupported, maxSupported]` on every call (see "Rules for Workflow Code").
 - **Cooperative Cancellation**: `CommitTurn` reports a requested cancellation at every checkpoint, after which no step starts. During a step, `RenewLease` signals cancellation (`ErrExecutionCanceled`) to the Heartbeater, which tells the Runner to cancel the active `Step`'s `context.Context`. A step that still finishes successfully is recorded before the execution becomes `canceled` (see "Rules for Workflow Code").
-- **Wakeup & Dependencies**: Configurable worker `PollInterval` plus an in-process wake channel in Embedded mode. Core, SDK, `memory`, `storagetest`, and `durabletest` have zero external dependencies (using `log/slog` and lightweight observability hooks); only `storage/postgres` (with `//go:embed` SQL migrations) and its test helper `internal/postgrestest` import `jackc/pgx/v5`.
+- **Wakeup & Dependencies**: Configurable worker `PollInterval` plus an in-process wake channel in Embedded mode. Core, SDK, `memory`, `storagetest`, and `durabletest` have zero external dependencies (using `log/slog`, hooks, and snapshots); only `storage/postgres` (with `//go:embed` SQL migrations) and its test helper `internal/postgrestest` import `jackc/pgx/v5`.
 - **CLI & Local Replay** (CLI planned for M3): `camille` CLI connects directly to Postgres via `--dsn`/`CAMILLE_DSN` for `inspect` (`--json`, `--export`), `cancel`, `retry`, and `resolve`, paired with `durabletest.ReplayFromJSON` for local determinism testing against user workflow code.
 
 ---

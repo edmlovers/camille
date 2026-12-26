@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/edmlovers/camille/storage"
@@ -17,6 +18,8 @@ const unrecordableFailure = "camille: the store permanently rejected this execut
 var (
 	errShutdown  = errors.New("camille: worker is shutting down")
 	errAbandoned = errors.New("camille: worker stopped before the execution was settled")
+
+	errLeaseExpired = errors.New("camille: the lease expired without progress")
 )
 
 func interruptionOf(ctx context.Context) error {
@@ -84,6 +87,10 @@ func (e ending) afterRejection(err error) ending {
 	}
 }
 
+func infoOf(exec storage.Execution) ExecutionInfo {
+	return ExecutionInfo{ID: exec.ID, WorkflowName: exec.WorkflowName, Queue: exec.Queue}
+}
+
 type turn struct {
 	exec     storage.Execution
 	version  int64
@@ -112,6 +119,9 @@ func (t *turn) commit(req storage.CommitTurnRequest) (storage.ExecutionStatus, e
 	req.CommitID = rand.Text()
 	req.LeaseToken = t.exec.LeaseToken
 	req.ExpectedVersion = t.version
+	if !req.KeepLease {
+		t.lease.releasing.Store(true)
+	}
 	sentAt := time.Now()
 	result, err := t.worker.checkpointer.submit(req, t.logger)
 	if err != nil {
@@ -197,6 +207,7 @@ func (t *turn) mismatchEnding(err error) ending {
 	attempt := t.attempt + 1
 	wakeupAt := t.worker.cfg.Clock.Now().Add(t.worker.cfg.MismatchBackoff.Backoff(attempt))
 	t.logger.Error("camille: worker code does not match the execution, releasing it", "error", err, "attempt", attempt, "retry_at", wakeupAt)
+	t.worker.observer.mismatchFound(Mismatch{Execution: infoOf(t.exec), Attempt: attempt, RetryAt: wakeupAt, Err: err})
 	return ending{
 		commit: &storage.CommitTurnRequest{
 			NewStatus:    storage.StatusPending,
@@ -265,7 +276,6 @@ func (t *turn) play() ending {
 		clock:   cfg.Clock,
 		codec:   cfg.Codec,
 		logger:  t.logger,
-		hooks:   cfg.Hooks,
 		limits:  cfg.Limits,
 	}
 	output, err, unwound := wctx.runWorkflow(workflow, t.exec.Input)
@@ -296,6 +306,9 @@ func (t *turn) settle(end ending) (storage.ExecutionStatus, error) {
 	for end.commit != nil {
 		status, err := t.commit(*end.commit)
 		if err == nil {
+			if end.commit.CountAttempt && status == storage.StatusFailed {
+				t.worker.observer.poisonPillFound(PoisonPill{Execution: infoOf(t.exec), Attempt: t.attempt + 1, Err: end.err})
+			}
 			return status, end.err
 		}
 		t.logger.Error("camille: the store rejected the end of a turn", "status", end.commit.NewStatus, "rejection", err, "error", end.commit.Error)
@@ -307,13 +320,19 @@ func (t *turn) settle(end ending) (storage.ExecutionStatus, error) {
 
 func (t *turn) run() (leaseGone bool) {
 	defer t.finish()
-	hooks, clock := t.worker.cfg.Hooks, t.worker.cfg.Clock
-	hookCtx := context.WithoutCancel(t.ctx)
+	observer, clock := t.worker.observer, t.worker.cfg.Clock
 	start := clock.Now()
-	hooks.OnTurnStart(hookCtx, t.exec)
+	observer.turnStarted(TurnStart{Execution: infoOf(t.exec)})
 	status, err := t.settle(t.play())
-	hooks.OnTurnEnd(hookCtx, t.exec, status, clock.Now().Sub(start), err)
-	return status != storage.StatusRunning || errors.Is(err, storage.ErrStaleLease) || errors.Is(err, storage.ErrNotFound)
+	observer.turnEnded(TurnEnd{Execution: infoOf(t.exec), Status: status, Duration: clock.Now().Sub(start), Err: err})
+	if status != storage.StatusRunning {
+		return true
+	}
+	if isLeaseLoss(err) {
+		t.lease.reportLoss(err)
+		return true
+	}
+	return false
 }
 
 func (w *worker) beginTurn(claimed claimedExecution) *turn {
@@ -330,6 +349,11 @@ func (w *worker) beginTurn(claimed claimedExecution) *turn {
 		renewing:    make(chan struct{}, 1),
 		extendedAt:  claimed.sentAt,
 	}
+	var reported sync.Once
+	lease.reportLoss = func(err error) {
+		reported.Do(func() { w.observer.leaseLost(LeaseLost{Execution: infoOf(exec), Err: err}) })
+	}
+	w.active.Add(1)
 	w.heartbeater.watch(lease)
 	return &turn{
 		exec:     exec,
@@ -342,6 +366,7 @@ func (w *worker) beginTurn(claimed claimedExecution) *turn {
 		lease:    lease,
 		logger:   logger,
 		finish: func() {
+			w.active.Add(-1)
 			releaseLease()
 			interrupt(nil)
 		},

@@ -1,23 +1,94 @@
 package engine
 
 import (
-	"context"
 	"time"
 
 	"github.com/edmlovers/camille/storage"
 )
 
-type Hooks interface {
-	OnTurnStart(ctx context.Context, exec storage.Execution)
-	OnTurnEnd(ctx context.Context, exec storage.Execution, newStatus storage.ExecutionStatus, duration time.Duration, err error)
-	OnStepStart(ctx context.Context, execID string, stepKey string, attempt int)
-	OnStepEnd(ctx context.Context, execID string, stepKey string, attempt int, duration time.Duration, err error)
+type Hooks struct {
+	OnTurnStart func(TurnStart)
+	OnTurnEnd   func(TurnEnd)
+	OnStepStart func(StepStart)
+	OnStepEnd   func(StepEnd)
+
+	OnLeaseLost          func(LeaseLost)
+	OnLeasesRecovered    func(LeasesRecovered)
+	OnMismatch           func(Mismatch)
+	OnPoisonPill         func(PoisonPill)
+	OnOutcomeUnknown     func(OutcomeUnknown)
+	OnStorageUnavailable func(StorageUnavailable)
+	OnStorageRestored    func(StorageRestored)
 }
 
-type NopHooks struct{}
-
-func (NopHooks) OnTurnStart(context.Context, storage.Execution) {}
-func (NopHooks) OnTurnEnd(context.Context, storage.Execution, storage.ExecutionStatus, time.Duration, error) {
+type ExecutionInfo struct {
+	ID           string
+	WorkflowName string
+	Queue        string
 }
-func (NopHooks) OnStepStart(context.Context, string, string, int)                     {}
-func (NopHooks) OnStepEnd(context.Context, string, string, int, time.Duration, error) {}
+
+type TurnStart struct {
+	Execution ExecutionInfo
+}
+
+type TurnEnd struct {
+	Execution ExecutionInfo
+	Status    storage.ExecutionStatus
+	Duration  time.Duration
+	Err       error
+}
+
+type StepStart struct {
+	Execution ExecutionInfo
+	StepKey   string
+	Attempt   int
+}
+
+type StepEnd struct {
+	Execution ExecutionInfo
+	StepKey   string
+	Attempt   int
+	Duration  time.Duration
+	Err       error
+}
+
+type LeaseLost struct {
+	Execution ExecutionInfo
+	Err       error
+}
+
+type LeasesRecovered struct {
+	Queue      string
+	Executions []storage.RecoveredExecution
+}
+
+type Mismatch struct {
+	Execution ExecutionInfo
+	Attempt   int
+	RetryAt   time.Time
+	Err       error
+}
+
+type PoisonPill struct {
+	Execution ExecutionInfo
+	Attempt   int
+	Err       error
+}
+
+type OutcomeUnknown struct {
+	Execution ExecutionInfo
+	StepKey   string
+	Attempt   int
+	StartSeq  int64
+	Reason    string
+}
+
+type StorageUnavailable struct {
+	Queue string
+	For   time.Duration
+}
+
+type StorageRestored struct {
+	Queue string
+	After time.Duration
+}

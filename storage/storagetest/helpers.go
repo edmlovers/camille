@@ -47,8 +47,8 @@ func expectNothingClaimable(t *testing.T, store storage.Store) {
 func recoverExpired(t *testing.T, store storage.Store, want int) {
 	t.Helper()
 	recovered, err := store.RecoverExpired(context.Background(), storage.DefaultQueue, 100)
-	if err != nil || recovered != want {
-		t.Fatalf("expected RecoverExpired to recover %d, got %d err=%v", want, recovered, err)
+	if err != nil || len(recovered) != want {
+		t.Fatalf("expected RecoverExpired to recover %d, got %+v err=%v", want, recovered, err)
 	}
 }
 

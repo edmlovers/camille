@@ -121,6 +121,10 @@ func runNameCases(t *testing.T, newStore Factory, baseTime time.Time) {
 			_, err := store.LoadJournal(ctx, name)
 			return err
 		},
+		"MeasureBacklog/Queue": func(store storage.Store, _ storage.Execution, name string) error {
+			_, err := store.MeasureBacklog(ctx, name, 1)
+			return err
+		},
 		"ListExecutions/Queue": func(store storage.Store, _ storage.Execution, name string) error {
 			_, err := store.ListExecutions(ctx, storage.ListExecutionsFilter{Queue: name})
 			return err

@@ -11,7 +11,7 @@ type EngineProtocol interface {
 	Probe(ctx context.Context) error
 	StartExecution(ctx context.Context, req StartExecutionRequest) (storage.Execution, bool, error)
 	ClaimExecutions(ctx context.Context, leaseOwner string, queue string, workflowNames []string, leaseTTL time.Duration, limit int) ([]storage.ClaimedExecution, error)
-	RecoverExpired(ctx context.Context, queue string, limit int) (int, error)
+	RecoverExpired(ctx context.Context, queue string, limit int) ([]storage.RecoveredExecution, error)
 	RenewLease(ctx context.Context, execID string, leaseToken int64, leaseTTL time.Duration) error
 	CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (storage.CommitTurnResult, error)
 	DeliverSignal(ctx context.Context, execID string, sig storage.Signal) error
@@ -21,6 +21,7 @@ type EngineProtocol interface {
 	GetExecution(ctx context.Context, execID string) (storage.Execution, error)
 	LoadJournal(ctx context.Context, execID string) ([]storage.JournalEvent, error)
 	ListExecutions(ctx context.Context, filter storage.ListExecutionsFilter) ([]storage.Execution, error)
+	MeasureBacklog(ctx context.Context, queue string, limit int) ([]storage.WorkflowBacklog, error)
 }
 
 type StartExecutionRequest struct {

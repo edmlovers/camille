@@ -24,6 +24,7 @@ type Config struct {
 	Hooks          Hooks
 	Limits         Limits
 
+	BacklogInterval       time.Duration
 	MismatchBackoff       RetryPolicy
 	ShutdownGracePeriod   time.Duration
 	ShutdownCancelTimeout time.Duration
@@ -55,8 +56,8 @@ func (c *Config) withDefaults() Config {
 	if out.Logger == nil {
 		out.Logger = slog.Default()
 	}
-	if out.Hooks == nil {
-		out.Hooks = NopHooks{}
+	if out.BacklogInterval == 0 {
+		out.BacklogInterval = 30 * time.Second
 	}
 	out.Limits = out.Limits.WithDefaults()
 	if out.MismatchBackoff == (RetryPolicy{}) {
@@ -75,9 +76,11 @@ type Engine struct {
 	cfg    Config
 	proto  protocol.EngineProtocol
 	wakeCh chan struct{}
+	totals *totals
 
 	mu        sync.RWMutex
 	workflows map[string]WorkflowFunc
+	running   map[*worker]struct{}
 }
 
 func New(proto protocol.EngineProtocol, cfg Config) *Engine {
@@ -85,7 +88,9 @@ func New(proto protocol.EngineProtocol, cfg Config) *Engine {
 		cfg:       cfg.withDefaults(),
 		proto:     proto,
 		wakeCh:    make(chan struct{}, 1),
+		totals:    &totals{},
 		workflows: make(map[string]WorkflowFunc),
+		running:   make(map[*worker]struct{}),
 	}
 }
 
@@ -141,4 +146,21 @@ func (e *Engine) registeredNames() []string {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return slices.Sorted(maps.Keys(e.workflows))
+}
+
+func (e *Engine) trackWorker(w *worker) (forget func()) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.running[w] = struct{}{}
+	return func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		delete(e.running, w)
+	}
+}
+
+func (e *Engine) runningWorkers() []*worker {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return slices.Collect(maps.Keys(e.running))
 }

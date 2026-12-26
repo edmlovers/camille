@@ -52,6 +52,10 @@ _Avoid_: Event, webhook, message
 A logical routing partition used to group **Execution**s and scope **Idempotency Key** uniqueness and worker polling.
 _Avoid_: Topic, channel, pool
 
+**Backlog**:
+The **Execution**s of a **Queue** that could start now but that no worker has claimed yet, not those still sleeping, backing off, or waiting for a **Signal**.
+_Avoid_: Queue length, pending count, lag
+
 **Idempotency Key**:
 An optional caller-supplied key, unique within a **Queue**, that prevents duplicate **Execution** creation on retried triggers and belongs to one workflow.
 _Avoid_: Deduplication key, request ID

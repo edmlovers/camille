@@ -66,17 +66,17 @@ func (s *Store) ClaimExecutions(ctx context.Context, leaseOwner string, queue st
 	return claimed, nil
 }
 
-func (s *Store) RecoverExpired(ctx context.Context, queue string, limit int) (int, error) {
+func (s *Store) RecoverExpired(ctx context.Context, queue string, limit int) ([]storage.RecoveredExecution, error) {
 	if err := storage.ValidateName(storage.NameQueue, queue); err != nil {
-		return 0, describe("recover expired leases", err)
+		return nil, describe("recover expired leases", err)
 	}
 	if queue == "" {
 		queue = storage.DefaultQueue
 	}
 	if limit <= 0 {
-		return 0, nil
+		return nil, nil
 	}
-	var recovered int
+	var recovered []storage.RecoveredExecution
 	err := s.inTx(ctx, "recover expired leases", func(tx pgx.Tx) error {
 		expired, err := lockCandidates(ctx, tx, `
 			SELECT id FROM camille_executions
@@ -87,28 +87,35 @@ func (s *Store) RecoverExpired(ctx context.Context, queue string, limit int) (in
 		if err != nil || len(expired) == 0 {
 			return err
 		}
-		_, err = tx.Exec(ctx, `
-			UPDATE camille_executions AS e
-			SET status = outcome.status,
-				attempt = CASE outcome.status WHEN 'canceled' THEN e.attempt ELSE e.attempt + 1 END,
-				error = CASE outcome.status
-					WHEN 'failed' THEN 'max execution attempts (' || e.max_attempts || ') exceeded after lease expiry'
-					ELSE e.error END,
-				lease_owner = '', lease_expires_at = NULL, wakeup_at = NULL, waiting_signal = '',
-				version = e.version + 1, updated_at = $2
-			FROM (
-				SELECT id, CASE
-					WHEN cancel_requested THEN 'canceled'
-					WHEN max_attempts > 0 AND attempt + 1 >= max_attempts THEN 'failed'
-					ELSE 'pending' END AS status
-				FROM camille_executions WHERE id = ANY($1)
-			) AS outcome
-			WHERE e.id = outcome.id`, expired, s.now())
-		recovered = len(expired)
+		rows, err := tx.Query(ctx, `
+			WITH recovered AS (
+				UPDATE camille_executions AS e
+				SET status = outcome.status,
+					attempt = CASE outcome.status WHEN 'canceled' THEN e.attempt ELSE e.attempt + 1 END,
+					error = CASE outcome.status
+						WHEN 'failed' THEN 'max execution attempts (' || e.max_attempts || ') exceeded after lease expiry'
+						ELSE e.error END,
+					lease_owner = '', lease_expires_at = NULL, wakeup_at = NULL, waiting_signal = '',
+					version = e.version + 1, updated_at = $2
+				FROM (
+					SELECT id, CASE
+						WHEN cancel_requested THEN 'canceled'
+						WHEN max_attempts > 0 AND attempt + 1 >= max_attempts THEN 'failed'
+						ELSE 'pending' END AS status
+					FROM camille_executions WHERE id = ANY($1)
+				) AS outcome
+				WHERE e.id = outcome.id
+				RETURNING e.id, e.workflow_name, e.status, e.attempt, e.created_at
+			)
+			SELECT id, workflow_name, status, attempt FROM recovered ORDER BY created_at, id`, expired, s.now())
+		if err != nil {
+			return err
+		}
+		recovered, err = pgx.CollectRows(rows, pgx.RowToStructByPos[storage.RecoveredExecution])
 		return err
 	})
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	return recovered, nil
 }

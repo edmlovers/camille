@@ -107,13 +107,8 @@ func TestRetryRerunsOnlyTheFailedStep(t *testing.T) {
 	expectSameReplay(t, h, wf, handle.ID)
 }
 
-type attemptRecorder struct {
-	engine.NopHooks
-	attempts *[]int
-}
-
-func (r attemptRecorder) OnStepStart(_ context.Context, _ string, _ string, attempt int) {
-	*r.attempts = append(*r.attempts, attempt)
+func recordAttempts(attempts *[]int) engine.Hooks {
+	return engine.Hooks{OnStepStart: func(ev engine.StepStart) { *attempts = append(*attempts, ev.Attempt) }}
 }
 
 func TestEveryManualRetryGetsTheFullRetryPolicy(t *testing.T) {
@@ -121,11 +116,12 @@ func TestEveryManualRetryGetsTheFullRetryPolicy(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := durabletest.New(t)
 			var attempts []int
-			h.Engine = engine.NewEmbedded(h.Store, engine.Config{Clock: h.Clock, Hooks: attemptRecorder{attempts: &attempts}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
-			healthy := false
+			h.Engine = engine.NewEmbedded(h.Store, engine.Config{Clock: h.Clock, Hooks: recordAttempts(&attempts), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+			healthy, calls := false, 0
 			wf := sdk.NewWorkflow("flaky", func(ctx *sdk.Context, _ struct{}) (string, error) {
 				out, err := sdk.Step(ctx, "call", func(context.Context) (string, error) {
-					if healthy && attempts[len(attempts)-1] == 3 {
+					calls++
+					if healthy && calls%3 == 0 {
 						return "ok", nil
 					}
 					return "", errors.New("unavailable")
@@ -409,9 +405,11 @@ func TestUnknownOutcomeIsRepeatedOnlyWithConfirmation(t *testing.T) {
 func TestConfirmedRepeatOfAStartWithoutOutcomeGetsTheFullRetryPolicy(t *testing.T) {
 	h := durabletest.New(t)
 	var attempts []int
-	h.Engine = engine.NewEmbedded(h.Store, engine.Config{Clock: h.Clock, Hooks: attemptRecorder{attempts: &attempts}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	h.Engine = engine.NewEmbedded(h.Store, engine.Config{Clock: h.Clock, Hooks: recordAttempts(&attempts), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	calls := 0
 	wf := payOnce(func(context.Context) (string, error) {
-		if len(attempts) == 2 {
+		calls++
+		if calls == 2 {
 			runtime.Goexit()
 		}
 		return "", errors.New("busy")

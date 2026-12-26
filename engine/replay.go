@@ -22,7 +22,6 @@ func newReplayContext(ctx context.Context, exec storage.Execution, journal []sto
 		clock:      clock,
 		codec:      codec,
 		logger:     slog.Default(),
-		hooks:      NopHooks{},
 		replayOnly: true,
 	}
 }

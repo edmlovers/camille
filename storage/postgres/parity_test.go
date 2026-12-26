@@ -214,6 +214,15 @@ func snapshot(t *testing.T, store storage.Store) []any {
 			state = append(state, signals)
 		}
 	}
+	for _, queue := range []string{"", "other"} {
+		for _, limit := range []int{0, 100} {
+			backlogs, err := store.MeasureBacklog(ctx, queue, limit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state = append(state, backlogs)
+		}
+	}
 	return state
 }
 
