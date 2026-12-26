@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -21,6 +22,10 @@ type worker struct {
 	storage      *workerStorage
 	checkpointer *checkpointer
 	heartbeater  *heartbeater
+	observer     *observer
+
+	active  atomic.Int64
+	backlog atomic.Pointer[backlogMeasurement]
 
 	checkpointing sync.WaitGroup
 	beating       sync.WaitGroup
@@ -31,7 +36,8 @@ func (e *Engine) newWorker(accepting context.Context) *worker {
 	working, interrupt := context.WithCancelCause(detached)
 	storing, abandon := context.WithCancelCause(detached)
 	beating, stopBeats := context.WithCancel(detached)
-	store := newWorkerStorage(e.proto, e.cfg)
+	observer := newObserver(e.cfg, e.totals)
+	store := newWorkerStorage(e.proto, e.cfg, observer)
 	w := &worker{
 		cfg:          e.cfg,
 		lookup:       e.lookup,
@@ -44,6 +50,7 @@ func (e *Engine) newWorker(accepting context.Context) *worker {
 		storage:      store,
 		checkpointer: newCheckpointer(storing, store),
 		heartbeater:  newHeartbeater(beating, store, e.cfg.LeaseTTL),
+		observer:     observer,
 	}
 	w.checkpointing.Go(w.checkpointer.run)
 	w.beating.Go(w.heartbeater.run)
@@ -65,6 +72,7 @@ func (w *worker) stop(settled <-chan struct{}, grace time.Duration) (abandoned b
 	w.beating.Wait()
 	w.interrupt(errShutdown)
 	w.abandon(errAbandoned)
+	w.observer.close()
 	return abandoned
 }
 
@@ -73,6 +81,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		return err
 	}
 	w := e.newWorker(ctx)
+	defer e.trackWorker(w)()
 	slots := make(chan struct{}, e.cfg.MaxConcurrency)
 	for range e.cfg.MaxConcurrency {
 		slots <- struct{}{}
@@ -96,6 +105,10 @@ func (e *Engine) Run(ctx context.Context) error {
 	components.Go(func() { recoverer.run(w.accepting) })
 	components.Go(func() { poller.run(w.accepting, w.working) })
 	components.Go(runner.run)
+	if e.cfg.BacklogInterval > 0 {
+		meter := &backlogMeter{worker: w, interval: e.cfg.BacklogInterval, workflows: e.registeredNames, logger: e.cfg.Logger}
+		components.Go(func() { meter.run(w.accepting) })
+	}
 	settled := make(chan struct{})
 	go func() {
 		defer close(settled)
@@ -113,7 +126,7 @@ func (w *worker) recoverAndClaim(ctx context.Context, workflows []string, limit 
 		if err != nil {
 			return nil, fmt.Errorf("camille: recover expired leases: %w", err)
 		}
-		if recovered < recoverBatchSize {
+		if len(recovered) < recoverBatchSize {
 			break
 		}
 	}

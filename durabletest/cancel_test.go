@@ -132,9 +132,11 @@ func TestAtMostOnceStepCanceledAtItsStartDoesNotRunAndNeedsNoConfirmation(t *tes
 				defer shutdown()
 				store := &commitHook{Store: h.Store}
 				var attempts []int
-				eng := engine.NewEmbedded(store, engine.Config{Clock: h.Clock, Hooks: attemptRecorder{attempts: &attempts}, Logger: slog.New(slog.DiscardHandler)})
+				eng := engine.NewEmbedded(store, engine.Config{Clock: h.Clock, Hooks: recordAttempts(&attempts), Logger: slog.New(slog.DiscardHandler)})
+				calls := 0
 				wf := payOnce(func(context.Context) (string, error) {
-					if len(attempts) == 1 {
+					calls++
+					if calls == 1 {
 						return "", errors.New("busy")
 					}
 					return "paid", nil

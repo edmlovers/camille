@@ -29,6 +29,7 @@ const (
 	MethodGetExecution          Method = "GetExecution"
 	MethodLoadJournal           Method = "LoadJournal"
 	MethodListExecutions        Method = "ListExecutions"
+	MethodMeasureBacklog        Method = "MeasureBacklog"
 )
 
 var (
@@ -56,7 +57,7 @@ func NewFaultyStore(inner storage.Store) *FaultyStore {
 
 func (m Method) isRead() bool {
 	switch m {
-	case MethodGetExecution, MethodLoadJournal, MethodListExecutions, MethodListUnconsumedSignals:
+	case MethodGetExecution, MethodLoadJournal, MethodListExecutions, MethodListUnconsumedSignals, MethodMeasureBacklog:
 		return true
 	default:
 		return false
@@ -433,8 +434,8 @@ func (s *FaultyStore) ClaimExecutions(ctx context.Context, leaseOwner string, qu
 	})
 }
 
-func (s *FaultyStore) RecoverExpired(ctx context.Context, queue string, limit int) (int, error) {
-	return invoke(ctx, s, storeCall{method: MethodRecoverExpired}, func() (int, error) {
+func (s *FaultyStore) RecoverExpired(ctx context.Context, queue string, limit int) ([]storage.RecoveredExecution, error) {
+	return invoke(ctx, s, storeCall{method: MethodRecoverExpired}, func() ([]storage.RecoveredExecution, error) {
 		return s.inner.RecoverExpired(ctx, queue, limit)
 	})
 }
@@ -490,5 +491,11 @@ func (s *FaultyStore) LoadJournal(ctx context.Context, execID string) ([]storage
 func (s *FaultyStore) ListExecutions(ctx context.Context, filter storage.ListExecutionsFilter) ([]storage.Execution, error) {
 	return invoke(ctx, s, storeCall{method: MethodListExecutions}, func() ([]storage.Execution, error) {
 		return s.inner.ListExecutions(ctx, filter)
+	})
+}
+
+func (s *FaultyStore) MeasureBacklog(ctx context.Context, queue string, limit int) ([]storage.WorkflowBacklog, error) {
+	return invoke(ctx, s, storeCall{method: MethodMeasureBacklog}, func() ([]storage.WorkflowBacklog, error) {
+		return s.inner.MeasureBacklog(ctx, queue, limit)
 	})
 }

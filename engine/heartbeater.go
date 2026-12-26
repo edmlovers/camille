@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/edmlovers/camille/storage"
@@ -17,6 +18,8 @@ type heldLease struct {
 	interrupt   context.CancelCauseFunc
 	logger      *slog.Logger
 	renewing    chan struct{}
+	reportLoss  func(error)
+	releasing   atomic.Bool
 
 	mu         sync.Mutex
 	extendedAt time.Time
@@ -28,6 +31,17 @@ func (l *heldLease) extendedSince(sentAt time.Time) {
 	if sentAt.After(l.extendedAt) {
 		l.extendedAt = sentAt
 	}
+}
+
+func (l *heldLease) refused(err error) {
+	l.interrupt(err)
+	if isLeaseLoss(err) && !l.releasing.Load() {
+		l.reportLoss(err)
+	}
+}
+
+func isLeaseLoss(err error) bool {
+	return errors.Is(err, storage.ErrStaleLease) || errors.Is(err, storage.ErrNotFound)
 }
 
 func (l *heldLease) age() time.Duration {
@@ -107,7 +121,7 @@ func (h *heartbeater) keepAlive(lease *heldLease) {
 			delay = timing.renewBackoffAfter(failures)
 			lease.logger.Warn("camille: lease renewal failed, retrying", "error", err)
 		default:
-			lease.interrupt(err)
+			lease.refused(err)
 			return
 		}
 	}
@@ -128,7 +142,7 @@ func (h *heartbeater) confirm(ctx context.Context, lease *heldLease) error {
 				return err
 			}
 		default:
-			lease.interrupt(err)
+			lease.refused(err)
 			return err
 		}
 	}

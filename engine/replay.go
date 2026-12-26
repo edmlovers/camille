@@ -29,7 +29,6 @@ func Replay(ctx context.Context, execID string, wf WorkflowFunc, input []byte, j
 		clock:      clock,
 		codec:      codec,
 		logger:     slog.Default(),
-		hooks:      NopHooks{},
 		replayOnly: true,
 	}
 

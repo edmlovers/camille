@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/edmlovers/camille/engine"
 	"github.com/edmlovers/camille/sdk"
 	"github.com/edmlovers/camille/storage"
 	"github.com/edmlovers/camille/storage/storagetest"
@@ -168,36 +167,30 @@ func atMostOnceIsUnknownWhenPartitioned(w *world) {
 	w.expectPayment("payment-1", effects, 1, handledUnknown, events...)
 }
 
-type stalledStart struct {
-	engine.NopHooks
-	reached chan struct{}
-	resume  chan struct{}
-}
-
-func (h *stalledStart) OnStepStart(context.Context, string, string, int) {
-	close(h.reached)
-	<-h.resume
-}
-
 func atMostOnceMayRunLateButNeverTwice(w *world) {
 	effects := &sideEffects{}
+	stall := w.blockingStep()
+	stalling := sdk.NewWorkflow("payment", func(ctx *sdk.Context, _ struct{}) (string, error) {
+		return sdk.Step(ctx, "charge", func(stepCtx context.Context) (string, error) {
+			_, _ = stall.runIgnoringCancellation(stepCtx)
+			effects.happen(ctx.ExecutionID())
+			return "paid", nil
+		}, sdk.WithAtMostOnce())
+	})
 	wf := payment(effects, paid)
-	stall := &stalledStart{reached: make(chan struct{}), resume: make(chan struct{})}
-	resume := sync.OnceFunc(func() { close(stall.resume) })
-	w.t.Cleanup(resume)
-	stalled := w.worker("stalled", func(cfg *engine.Config) { cfg.Hooks = stall })
+	stalled := w.worker("stalled")
 	successor := w.worker("successor")
-	sdk.Register(stalled.engine, wf)
+	sdk.Register(stalled.engine, stalling)
 	sdk.Register(successor.engine, wf)
 	stalled.start()
 	startAs(w, wf, "payment-1", struct{}{})
-	w.awaitClosed("the start to be acknowledged", stall.reached)
+	w.awaitClosed("the start to be acknowledged", stall.started)
 	partition := stalled.faults.StartOutage()
 	successor.start()
 	events := []storage.EventType{storage.EventStepStarted, storage.EventStepOutcomeUnknown}
 	w.expectPayment("payment-1", effects, 0, handledUnknown, events...)
 
-	resume()
+	stall.release()
 	partition.Release()
 	time.Sleep(2 * w.ttl)
 	w.expectPayment("payment-1", effects, 1, handledUnknown, events...)

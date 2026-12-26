@@ -2,6 +2,7 @@ package chaostest
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -11,21 +12,24 @@ import (
 	"github.com/edmlovers/camille/storage/storagetest"
 )
 
-type stalledTurnEnd struct {
-	engine.NopHooks
-	executionID string
-	proceed     chan struct{}
-	ended       chan struct{}
+type lateReleases struct {
+	storage.Store
+	proceed <-chan struct{}
+	late    atomic.Bool
 }
 
-func stallFirstTurnEnd(executionID string) *stalledTurnEnd {
-	return &stalledTurnEnd{executionID: executionID, proceed: make(chan struct{}), ended: make(chan struct{})}
+func (s *lateReleases) CommitTurn(ctx context.Context, req storage.CommitTurnRequest) (storage.CommitTurnResult, error) {
+	result, err := s.Store.CommitTurn(ctx, req)
+	if err == nil && !req.KeepLease && s.late.CompareAndSwap(false, true) {
+		<-s.proceed
+	}
+	return result, err
 }
 
-func (h *stalledTurnEnd) OnTurnEnd(_ context.Context, exec storage.Execution, _ storage.ExecutionStatus, _ time.Duration, _ error) {
-	if exec.ID == h.executionID && exec.LeaseToken == 1 {
-		<-h.proceed
-		close(h.ended)
+func signalFirstTurnEnd(ended chan<- struct{}) func(*engine.Config) {
+	var once sync.Once
+	return func(cfg *engine.Config) {
+		cfg.Hooks.OnTurnEnd = func(engine.TurnEnd) { once.Do(func() { close(ended) }) }
 	}
 }
 
@@ -49,8 +53,14 @@ func lateTurnEndKeepsNewerClaim(opts ...sdk.StepOption) func(w *world) {
 			}
 			return sdk.Step(ctx, "charge", charge.run, opts...)
 		})
-		firstTurn := stallFirstTurnEnd("approved-1")
-		worker := w.worker("only", func(cfg *engine.Config) { cfg.Hooks = firstTurn })
+		ended, proceed := make(chan struct{}), make(chan struct{})
+		proceedOnce := sync.OnceFunc(func() { close(proceed) })
+		w.t.Cleanup(proceedOnce)
+		late := *w
+		late.connect = func(clock storage.Clock) storage.Store {
+			return &lateReleases{Store: w.connect(clock), proceed: proceed}
+		}
+		worker := late.worker("only", signalFirstTurnEnd(ended))
 		sdk.Register(worker.engine, wf)
 		worker.start()
 		startAs(w, wf, "approved-1", struct{}{})
@@ -60,8 +70,8 @@ func lateTurnEndKeepsNewerClaim(opts ...sdk.StepOption) func(w *world) {
 		}
 		w.awaitClosed("the step to start under the second claim", charge.started)
 
-		close(firstTurn.proceed)
-		w.awaitClosed("the first turn to end", firstTurn.ended)
+		proceedOnce()
+		w.awaitClosed("the first turn to end", ended)
 		w.looksUpUnansweredClaims(worker)
 		charge.release()
 		if exec := w.awaitStatus("approved-1", storage.StatusCompleted); exec.LeaseToken != 2 || charge.calls.Load() != 1 {
@@ -81,20 +91,19 @@ func supersededTurnKeepsNewerClaimOfItsWorker(w *world) {
 			return second.run(stepCtx)
 		})
 	})
-	firstTurn := stallFirstTurnEnd("superseded-1")
-	worker := w.worker("only", func(cfg *engine.Config) { cfg.Hooks = firstTurn })
+	ended := make(chan struct{})
+	worker := w.worker("only", signalFirstTurnEnd(ended))
 	sdk.Register(worker.engine, wf)
 	worker.start()
 	startAs(w, wf, "superseded-1", struct{}{})
 	w.awaitClosed("the first run to start", first.started)
-	if n, err := w.connect(skewedClock{offset: 2 * w.ttl}).RecoverExpired(context.Background(), storage.DefaultQueue, 1); n != 1 || err != nil {
-		w.t.Fatalf("RecoverExpired: n=%d err=%v", n, err)
+	if recovered, err := w.connect(skewedClock{offset: 2 * w.ttl}).RecoverExpired(context.Background(), storage.DefaultQueue, 1); len(recovered) != 1 || err != nil {
+		w.t.Fatalf("RecoverExpired: recovered %+v err=%v", recovered, err)
 	}
 	w.awaitClosed("the same worker to claim again", second.started)
 
 	first.release()
-	close(firstTurn.proceed)
-	w.awaitClosed("the superseded turn to end", firstTurn.ended)
+	w.awaitClosed("the superseded turn to end", ended)
 	w.looksUpUnansweredClaims(worker)
 	second.release()
 	if exec := w.awaitStatus("superseded-1", storage.StatusCompleted); exec.LeaseToken != 2 || runs.Load() != 2 {

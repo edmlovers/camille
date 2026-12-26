@@ -101,7 +101,7 @@ func (w *WorkflowContext) attemptStep(stepKey string, attempt int, fn func(conte
 	}
 
 	start := w.clock.Now()
-	w.hooks.OnStepStart(stepCtx, w.exec.ID, stepKey, attempt)
+	w.turn.worker.observer.stepStarted(StepStart{Execution: infoOf(w.exec), StepKey: stepKey, Attempt: attempt})
 	w.guard.ranStep = true
 	payload, err := fn(stepCtx)
 	outcome := stepOutcome{payload: payload, err: err, refused: w.guard.takeRefusedCall()}
@@ -114,7 +114,7 @@ func (w *WorkflowContext) attemptStep(stepKey string, attempt int, fn func(conte
 	if outcome.refused != nil {
 		reported = outcome.refused
 	}
-	w.hooks.OnStepEnd(stepCtx, w.exec.ID, stepKey, attempt, w.clock.Now().Sub(start), reported)
+	w.turn.worker.observer.stepEnded(StepEnd{Execution: infoOf(w.exec), StepKey: stepKey, Attempt: attempt, Duration: w.clock.Now().Sub(start), Err: reported})
 
 	outcome.interruption = interruptionOf(stepCtx)
 	outcome.contextEnded = stepCtx.Err() != nil

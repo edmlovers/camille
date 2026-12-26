@@ -119,12 +119,13 @@ func TestCanceledContextIsReported(t *testing.T) {
 	_, loadErr := store.LoadJournal(ctx, "exec")
 	_, claimErr := store.ClaimExecutions(ctx, "w1", "", []string{"wf"}, time.Second, 1)
 	_, recoverErr := store.RecoverExpired(ctx, "", 1)
+	_, backlogErr := store.MeasureBacklog(ctx, "", 1)
 	_, commitErr := store.CommitTurn(ctx, storage.CommitTurnRequest{ExecutionID: "exec", CommitID: "commit", NewStatus: storage.StatusPending})
 	_, signalsErr := store.ListUnconsumedSignals(ctx, "exec", "")
 	for operation, err := range map[string]error{
 		"CreateExecution": createErr, "GetExecution": getErr, "ListExecutions": listErr, "LoadJournal": loadErr,
 		"CancelExecution": store.CancelExecution(ctx, "exec"), "RetryExecution": store.RetryExecution(ctx, "exec", storage.RetryRequest{ID: "retry"}),
-		"ClaimExecutions": claimErr, "RecoverExpired": recoverErr, "CommitTurn": commitErr, "ListUnconsumedSignals": signalsErr,
+		"ClaimExecutions": claimErr, "RecoverExpired": recoverErr, "MeasureBacklog": backlogErr, "CommitTurn": commitErr, "ListUnconsumedSignals": signalsErr,
 		"Probe":         store.Probe(ctx),
 		"RenewLease":    store.RenewLease(ctx, "exec", 1, time.Second),
 		"DeliverSignal": store.DeliverSignal(ctx, "exec", storage.Signal{ID: "s1", Name: "go"}),

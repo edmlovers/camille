@@ -83,8 +83,8 @@ func runRecoveryCases(t *testing.T, newStore Factory, baseTime time.Time) {
 		recoverExpired(t, store, 0)
 		clock.Advance(time.Second)
 		expectNothingClaimable(t, store)
-		if n, err := store.RecoverExpired(ctx, storage.DefaultQueue, 0); err != nil || n != 0 {
-			t.Fatalf("expected limit 0 to recover nothing, got %d err=%v", n, err)
+		if n, err := store.RecoverExpired(ctx, storage.DefaultQueue, 0); err != nil || len(n) != 0 {
+			t.Fatalf("expected limit 0 to recover nothing, got %+v err=%v", n, err)
 		}
 		recoverExpired(t, store, 1)
 
@@ -141,7 +141,8 @@ func runRecoveryCases(t *testing.T, newStore Factory, baseTime time.Time) {
 				defer wg.Done()
 				<-start
 				for {
-					n, err := store.RecoverExpired(ctx, storage.DefaultQueue, 3)
+					recovered, err := store.RecoverExpired(ctx, storage.DefaultQueue, 3)
+					n := len(recovered)
 					if err != nil {
 						t.Errorf("RecoverExpired: %v", err)
 						return

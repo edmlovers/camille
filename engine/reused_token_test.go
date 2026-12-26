@@ -64,7 +64,7 @@ func (s *failingOverStore) CommitTurn(ctx context.Context, req storage.CommitTur
 	return s.current().CommitTurn(ctx, req)
 }
 
-func (s *failingOverStore) RecoverExpired(ctx context.Context, queue string, limit int) (int, error) {
+func (s *failingOverStore) RecoverExpired(ctx context.Context, queue string, limit int) ([]storage.RecoveredExecution, error) {
 	return s.current().RecoverExpired(ctx, queue, limit)
 }
 

@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"sync"
@@ -203,12 +204,12 @@ func (s *Store) ClaimExecutions(ctx context.Context, leaseOwner string, queue st
 	return claimed, nil
 }
 
-func (s *Store) RecoverExpired(ctx context.Context, queue string, limit int) (int, error) {
+func (s *Store) RecoverExpired(ctx context.Context, queue string, limit int) ([]storage.RecoveredExecution, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return nil, err
 	}
 	if err := storage.ValidateName(storage.NameQueue, queue); err != nil {
-		return 0, err
+		return nil, err
 	}
 	if queue == "" {
 		queue = storage.DefaultQueue
@@ -218,9 +219,9 @@ func (s *Store) RecoverExpired(ctx context.Context, queue string, limit int) (in
 	defer s.mu.Unlock()
 
 	now := s.clock.Now()
-	recovered := 0
+	var recovered []storage.RecoveredExecution
 	for _, exec := range s.oldestFirst(queue) {
-		if recovered >= limit {
+		if len(recovered) >= limit {
 			break
 		}
 		if !isLeaseExpired(exec, now) {
@@ -243,7 +244,7 @@ func (s *Store) RecoverExpired(ctx context.Context, queue string, limit int) (in
 		exec.WaitingSignal = ""
 		exec.Version++
 		exec.UpdatedAt = now
-		recovered++
+		recovered = append(recovered, storage.RecoveredExecution{ID: exec.ID, WorkflowName: exec.WorkflowName, Status: exec.Status, Attempt: exec.Attempt})
 	}
 
 	return recovered, nil
@@ -564,4 +565,43 @@ func (s *Store) ListExecutions(ctx context.Context, filter storage.ListExecution
 		out = out[:filter.Limit]
 	}
 	return out, nil
+}
+
+func (s *Store) MeasureBacklog(ctx context.Context, queue string, limit int) ([]storage.WorkflowBacklog, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := storage.ValidateName(storage.NameQueue, queue); err != nil {
+		return nil, err
+	}
+	if queue == "" {
+		queue = storage.DefaultQueue
+	}
+	if limit <= 0 {
+		return nil, nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.clock.Now()
+	byWorkflow := make(map[string]storage.WorkflowBacklog)
+	for _, exec := range s.executions {
+		if exec.Queue != queue || !isReady(exec, now) {
+			continue
+		}
+		since := exec.ReadySince()
+		backlog, found := byWorkflow[exec.WorkflowName]
+		if !found || since.Before(backlog.OldestReadySince) {
+			backlog.OldestReadySince = since
+		}
+		backlog.WorkflowName = exec.WorkflowName
+		backlog.Ready = min(backlog.Ready+1, limit)
+		byWorkflow[exec.WorkflowName] = backlog
+	}
+	var backlogs []storage.WorkflowBacklog
+	for _, name := range slices.Sorted(maps.Keys(byWorkflow)) {
+		backlogs = append(backlogs, byWorkflow[name])
+	}
+	return backlogs, nil
 }

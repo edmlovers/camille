@@ -136,11 +136,11 @@ func TestLeaseIsEitherRenewedOrRecovered(t *testing.T) {
 			wg.Go(func() {
 				<-start
 				for range 5 {
-					count, err := stores[1+worker%2].RecoverExpired(ctx, "", 3)
+					batch, err := stores[1+worker%2].RecoverExpired(ctx, "", 3)
 					if err != nil {
 						t.Errorf("RecoverExpired: %v", err)
 					}
-					recovered[worker] += count
+					recovered[worker] += len(batch)
 				}
 			})
 		}
@@ -307,8 +307,8 @@ func TestDiscoverySkipsLockedExecutions(t *testing.T) {
 
 	clock.Advance(leaseTTL)
 	lock = holdExecution(t, pool, "a")
-	if recovered, err := store.RecoverExpired(ctx, "", 2); err != nil || recovered != 2 {
-		t.Fatalf("expected recovery to fill its limit past the locked execution, got %d err=%v", recovered, err)
+	if recovered, err := store.RecoverExpired(ctx, "", 2); err != nil || len(recovered) != 2 {
+		t.Fatalf("expected recovery to fill its limit past the locked execution, got %+v err=%v", recovered, err)
 	}
 	lock.release(t)
 	if got := mustGet(t, store, "a"); got.Status != storage.StatusRunning {

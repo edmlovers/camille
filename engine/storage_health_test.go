@@ -20,7 +20,7 @@ func newObservedStorage(t *testing.T) (*workerStorage, *storagetest.FaultyStore)
 	t.Helper()
 	faults := storagetest.NewFaultyStore(memory.New(storage.RealClock{}))
 	cfg := Config{LeaseTTL: healthTTL}
-	return newWorkerStorage(protocol.NewInProcessTransport(faults, nil), cfg.withDefaults()), faults
+	return newWorkerStorage(protocol.NewInProcessTransport(faults, nil), cfg.withDefaults(), &observer{totals: &totals{}}), faults
 }
 
 func TestCallsThatWroteNothingDoNotEndAnOutage(t *testing.T) {
@@ -34,8 +34,8 @@ func TestCallsThatWroteNothingDoNotEndAnOutage(t *testing.T) {
 		if claimed, err := store.claim(ctx, []string{"order"}, 1); err != nil || len(claimed) != 0 {
 			t.Fatalf("expected an empty claim, got %v %v", claimed, err)
 		}
-		if recovered, err := store.recoverExpired(ctx); err != nil || recovered != 0 {
-			t.Fatalf("expected an empty recovery, got %d %v", recovered, err)
+		if recovered, err := store.recoverExpired(ctx); err != nil || len(recovered) != 0 {
+			t.Fatalf("expected an empty recovery, got %+v %v", recovered, err)
 		}
 		if err := store.renew(ctx, "missing", 1); !errors.Is(err, storage.ErrNotFound) {
 			t.Fatalf("expected ErrNotFound, got %v", err)

@@ -481,6 +481,7 @@ func Run(t *testing.T, newStore Factory) {
 	})
 
 	runRecoveryCases(t, newStore, baseTime)
+	runBacklogCases(t, newStore, baseTime)
 	runCommitCases(t, newStore, baseTime)
 	runIdentityCases(t, newStore, baseTime)
 	runLifecycleCases(t, newStore, baseTime)

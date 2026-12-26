@@ -231,12 +231,6 @@ func TestUnhandledUnknownOutcomeFailsExecutionAndRejectsPlainRetry(t *testing.T)
 	}
 }
 
-type crashBeforeStep struct {
-	engine.NopHooks
-}
-
-func (crashBeforeStep) OnStepStart(context.Context, string, string, int) { runtime.Goexit() }
-
 func TestCrashBetweenStartRecordAndStepCountsAsUnknown(t *testing.T) {
 	h := durabletest.New(t)
 	calls := 0
@@ -244,8 +238,11 @@ func TestCrashBetweenStartRecordAndStepCountsAsUnknown(t *testing.T) {
 		calls++
 		return "paid", nil
 	})
-	crashing := engine.NewEmbedded(h.Store, engine.Config{Clock: h.Clock, Hooks: crashBeforeStep{}, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
-	sdk.Register(crashing, wf)
+	crashing := engine.NewEmbedded(h.Store, engine.Config{Clock: h.Clock, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	sdk.Register(crashing, payOnce(func(context.Context) (string, error) {
+		runtime.Goexit()
+		return "", nil
+	}))
 	durabletest.Register(h, wf)
 	handle := durabletest.Start(h, wf, struct{}{})
 	if n, err := crashing.ProcessOnce(context.Background(), 1); n != 1 || err != nil {

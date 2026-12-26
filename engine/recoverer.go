@@ -50,10 +50,10 @@ func (r *recoverer) advance(ctx context.Context) (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
-	if recovered > 0 {
+	if len(recovered) > 0 {
 		r.wake()
 	}
-	if recovered >= recoverBatchSize {
+	if len(recovered) >= recoverBatchSize {
 		return 0, nil
 	}
 	r.nextRecovery = time.Now().Add(timing.recoverInterval)

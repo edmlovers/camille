@@ -93,8 +93,8 @@ func TestOldClaimThatWasRecoveredRunsNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		aged := runWithClaimDelay(t, 2*leaseTTL/3)
 		ahead := aged.store.WithClock(durabletest.NewVirtualClock(time.Now().Add(leaseTTL)))
-		if n, err := ahead.RecoverExpired(context.Background(), storage.DefaultQueue, 1); n != 1 || err != nil {
-			t.Fatalf("RecoverExpired: n=%d err=%v", n, err)
+		if recovered, err := ahead.RecoverExpired(context.Background(), storage.DefaultQueue, 1); len(recovered) != 1 || err != nil {
+			t.Fatalf("RecoverExpired: recovered %+v err=%v", recovered, err)
 		}
 		time.Sleep(leaseTTL)
 		if exec := mustGet(t, aged.handle); exec.Status != storage.StatusCompleted || exec.LeaseToken != 2 || aged.runs.Load() != 1 {

@@ -37,8 +37,10 @@ func (p *stepPanic) Error() string {
 func (w *WorkflowContext) recordOutcomeUnknown(stepKey string, attempt int, reason string) error {
 	ev := w.newStepEvent(storage.EventStepOutcomeUnknown, stepKey, attempt)
 	ev.Error = recordableText(reason)
-	w.record(ev)
+	w.write([]storage.JournalEvent{ev}, nil)
 	w.logger.Error("camille: the outcome of an at-most-once step is unknown, it will not run again", "step", stepKey, "attempt", attempt, "reason", ev.Error)
+	w.turn.worker.observer.outcomeUnknown(OutcomeUnknown{Execution: infoOf(w.exec), StepKey: stepKey, Attempt: attempt, Reason: ev.Error})
+	w.stopIfCanceled()
 	return recordedStepError(ev)
 }
 

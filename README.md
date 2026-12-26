@@ -328,7 +328,7 @@ go test ./...
   ```
 
   This also deletes their history and Signals. It frees their Idempotency Keys, so the same key then starts a new Execution. A deleted `failed` Execution can no longer be retried.
-- **There is no metrics adapter.** You can implement `engine.Hooks` yourself. Problems are logged with `log/slog`.
+- **There is no ready-made metrics adapter.** `Engine.Snapshot()` and `engine.Hooks` give you every signal. [The monitoring guide](./docs/operations/monitoring.md) has the code for Prometheus and suggested alerts. Problems are also logged with `log/slog`.
 - **There is no CLI.** Use `client.GetExecution`, `client.LoadJournal`, `client.Cancel` and `client.Retry`, or read the tables with SQL.
 - **An Execution fails after 10,000 journal events.** This limit and the 256 KB limit [can be changed](./ARCHITECTURE.md#intended-workload).
 - **The connection pool must be large enough.** Use more than twice `engine.Config.MaxConcurrency`, which is 8 by default. That is why the samples set `pool_max_conns=20`.
